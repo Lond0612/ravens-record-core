@@ -71,6 +71,15 @@ class FindContentRectTest(unittest.TestCase):
         match = boxed(1920, 1080, (0, 138, 1920, 942))
         self.assertTrue(near(screencap.find_content_rect(lobby), screencap.find_content_rect(match), px=8))
 
+    def test_corner_overlay_does_not_break_bars(self):
+        # 帯の隅に FPS 表示などの小さな明るい文字があっても、帯とみなす（2026-11-30 の実機: 右上の「60 FPS」）
+        for rect in ((245, 138, 1674, 942), (0, 138, 1920, 942)):
+            img = boxed(1920, 1080, rect)
+            img[2:14, 1880:1918] = 255  # 右上
+            img[1066:1078, 2:60] = 255  # 左下
+            r = screencap.find_content_rect(img)
+            self.assertTrue(near(r, (245, 138, 1674, 942), px=8), (rect, r))
+
     def test_thin_wide_strip_is_not_band(self):
         img = boxed(1920, 1080, (0, 400, 1920, 680))  # 暗い場面の中の、細長い明るい帯
         self.assertIsNone(screencap.find_content_rect(img))

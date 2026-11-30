@@ -623,7 +623,8 @@ def _is_black_strip(strip: np.ndarray) -> bool:
 
 _CONTENT_STEP = 4             # 間引いて調べる（画素の間隔）
 _CONTENT_EDGE_RATIO = 0.02    # 画面のどこにも、明るい画素がこの割合以上の行が無ければ（ほぼ真っ黒）、判定しない
-_CONTENT_MIN_AREA = 0.3       # 絵の範囲が、画像のこの割合より小さければ、帯とみなさない
+_CORNER_SKIP = 0.1            # 帯を数えるとき、画面の端からこの割合は除く（四隅の FPS 表示などを無視する）
+_CONTENT_MIN_AREA = 0.3      # 絵の範囲が、画像のこの割合より小さければ、帯とみなさない
 
 
 def _band_len(ratios: np.ndarray) -> int:
@@ -642,7 +643,11 @@ def find_content_rect(img: Optional[np.ndarray]) -> Optional[tuple[int, int, int
     h, w = img.shape[:2]
     step = _CONTENT_STEP
     bright = img[::step, ::step].max(axis=2) > _BAR_BRIGHT
-    rows, cols = bright.mean(axis=1), bright.mean(axis=0)
+    # 行は左右の端、列は上下の端を除いて数える（四隅に出る FPS 表示などで、帯が帯でなくなるのを防ぐ。2026-11-30 の実機で、
+    # 右上の「60 FPS」のために上の帯を見つけられず、21:9 のロビーを読めなかった）
+    bh, bw = bright.shape
+    mh, mw = int(bh * _CORNER_SKIP), int(bw * _CORNER_SKIP)
+    rows, cols = bright[:, mw:bw - mw].mean(axis=1), bright[mh:bh - mh, :].mean(axis=0)
     if rows.size == 0 or cols.size == 0 or rows.max() < _CONTENT_EDGE_RATIO:
         return None  # ほぼ真っ黒（暗転・ロード）: 判定しない
     top, bottom = _band_len(rows) * step, _band_len(rows[::-1]) * step
