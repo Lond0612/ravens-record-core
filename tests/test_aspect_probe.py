@@ -54,5 +54,12 @@ class AspectProbeTests(unittest.TestCase):
         self.assertEqual(names, ["after_match_3440x1440.png", "loading_3440x1440.png"])
 
 
+    def test_done_size_is_not_saved(self):
+        aspect_probe.mark_done("3440x1440")
+        aspect_probe.observe(frame(3440, 1440), "loading")
+        aspect_probe.observe(frame(7680, 1440), "loading")
+        names = sorted(p.name for p in aspect_probe.samples_dir().glob("*.png"))
+        self.assertEqual(names, ["loading_7680x1440.png"])
+
 if __name__ == "__main__":
     unittest.main()
