@@ -59,6 +59,22 @@ class FindContentRectTest(unittest.TestCase):
         img = boxed(2560, 1440, (0, 100, 1920, 1180))  # 16:9 だが中央に無い
         self.assertIsNone(screencap.find_content_rect(img))
 
+    def test_wide_band_in_16_9_window_gives_centre_16_9(self):
+        # 16:9 の窓に、ゲームが 21:9 の絵を上下の帯つきで描く（2026-11-30 の録画）: 帯の高さに合わせた中央の 16:9
+        img = boxed(1920, 1080, (0, 129, 1920, 951))
+        r = screencap.find_content_rect(img)
+        self.assertTrue(near(r, (960 - 731, 129, 960 + 730, 951), px=8), r)
+
+    def test_wide_band_and_lobby_box_give_same_rect(self):
+        # ロビー（帯の高さの 16:9 の枠）と試合中（帯いっぱい）で、同じ範囲になる（確定が外れない）
+        lobby = boxed(1920, 1080, (245, 138, 1674, 942))
+        match = boxed(1920, 1080, (0, 138, 1920, 942))
+        self.assertTrue(near(screencap.find_content_rect(lobby), screencap.find_content_rect(match), px=8))
+
+    def test_thin_wide_strip_is_not_band(self):
+        img = boxed(1920, 1080, (0, 400, 1920, 680))  # 暗い場面の中の、細長い明るい帯
+        self.assertIsNone(screencap.find_content_rect(img))
+
     def test_non_16_9_picture_is_not_band(self):
         img = boxed(2560, 1440, (640, 180, 1920, 1260))  # 中央だが 16:9 ではない
         self.assertIsNone(screencap.find_content_rect(img))
@@ -78,7 +94,7 @@ class ContentLocatorTest(unittest.TestCase):
 
     def test_locks_after_repeated_detection_and_keeps_through_dark_frames(self):
         img = boxed(2560, 1440, (320, 180, 2240, 1260))
-        self.assertIsNone(self.loc.rect(img))  # 1 回目ではまだ使わない
+        self.assertTrue(near(self.loc.rect(img), (320, 180, 2240, 1260)))  # 確定する前でも、見つかった範囲を使う（2026-11-30〜）
         locked = self.feed(img, 5)
         self.assertTrue(near(locked, (320, 180, 2240, 1260)))
         dark = np.zeros_like(img)
@@ -128,7 +144,7 @@ class GameAreaTest(unittest.TestCase):
     def test_bands_on_all_sides_are_trimmed_once_settled(self):
         img = boxed(2560, 1440, (320, 180, 2240, 1260))
         area, trimmed = screencap.game_area(img)
-        self.assertFalse(trimmed)  # 比率は 16:9 なので、確定するまでは切らない
+        self.assertTrue(trimmed)  # 比率は 16:9 でも、確定する前から切る（ロビーにいる短い間に読めるように。2026-11-30〜）
         self.settle(img)
         area, trimmed = screencap.game_area(img)
         self.assertTrue(trimmed)

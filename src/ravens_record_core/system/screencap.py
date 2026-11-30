@@ -652,6 +652,12 @@ def find_content_rect(img: Optional[np.ndarray]) -> Optional[tuple[int, int, int
     ih, iw = h - top - bottom, w - left - right
     if ih <= 0 or iw <= 0:
         return None
+    # 横長の帯（16:9 の窓の中に、ゲームが 21:9 などの絵を上下に帯を付けて描く）: 帯の高さに合わせた中央の 16:9 を返す。
+    # ロビー・メニューは、もともとこの範囲に描かれる（2026-11-30 の録画で確かめた）。試合中の絵（帯いっぱい）でも同じ範囲になるので、
+    # ロビーと試合中で範囲が入れ替わらない（ContentLocator の確定が外れない）
+    band = _wide_band_rect(w, h, top, bottom, left, right, step)
+    if band is not None:
+        return band
     # 絵の端が暗いと、測った範囲は少し小さくなる。長い方の辺に合わせて、ちょうど 16:9 にする
     if iw / ih > GAME_ASPECT:
         cw, ch = iw, int(round(iw / GAME_ASPECT))
@@ -668,6 +674,23 @@ def find_content_rect(img: Optional[np.ndarray]) -> Optional[tuple[int, int, int
     if x0 < _BAR_MIN_PX and y0 < _BAR_MIN_PX:
         return (0, 0, w, h)
     return (x0, y0, x0 + cw, y0 + ch)
+
+
+_WIDE_BAND_MIN_ASPECT = 2.0   # これより横長の帯だけを、横長の絵の帯とみなす（21:9 = 2.33、32:9 = 3.56）
+_WIDE_BAND_MIN_HEIGHT = 0.4   # 帯の高さが、画像のこの割合より小さければ、帯とみなさない（暗い場面の取り違えを防ぐ）
+
+
+def _wide_band_rect(w: int, h: int, top: int, bottom: int, left: int, right: int, step: int) -> Optional[tuple[int, int, int, int]]:
+    """上下に黒い帯があり、中が横長（21:9 など）の絵なら、帯の高さに合わせた中央の 16:9 の範囲。違えば None"""
+    ih, iw = h - top - bottom, w - left - right
+    tol = max(step * 2, int(0.02 * h))
+    if top < _BAR_MIN_PX or abs(top - bottom) > tol or abs(left - right) > tol or left > tol:
+        return None  # 上下の帯がそろっていない・左右にも帯がある: 横長の絵の帯ではない
+    if iw / ih < _WIDE_BAND_MIN_ASPECT or ih < _WIDE_BAND_MIN_HEIGHT * h:
+        return None
+    cw = int(round(ih * GAME_ASPECT))
+    x0 = (w - cw) // 2
+    return (x0, top, x0 + cw, top + ih)
 
 
 def _close(a: tuple, b: tuple, px: int = 8) -> bool:
@@ -718,6 +741,10 @@ class ContentLocator:
                 st["cand"], st["n"], st["t0"] = r, 1, now
             if st["n"] >= self.CONFIRM and now - st["t0"] >= self.CONFIRM_SEC:
                 st["locked"], st["next"] = st["cand"], now + self.RECHECK_SEC
+            if st["locked"] is None and r != (0, 0, w, h):
+                # まだ確定していなくても、いま見つかった帯の内側を使う（ロビーにいる短い間に、見出しを 5 秒おきに読むだけでは
+                # 確定が間に合わず、対戦の開始を見逃したため。2026-11-30。find_content_rect は 16:9・中央・十分な大きさのときだけ返す）
+                return r
             return st["locked"]
 
 
