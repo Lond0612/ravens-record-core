@@ -172,3 +172,47 @@ class SingleFlowProcessingTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FlowInScoreLogTest(unittest.TestCase):
+    """スコアの JSON に試合の流れを書き、試合の記録（MatchSession）に読み込む（v2.4.3〜）"""
+
+    def test_score_log_carries_flow_into_session(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from ravens_record_core.detectors import score_detector
+        from ravens_record_core.match_session import MatchSession
+        from ravens_record_core.monitor import post_match
+        flow = {"v": 1, "rounds": [{"n": 1, "limit": 120, "start_t": 1.0, "samples": [[0, 100, 100, 0, 0]], "events": [], "loser": None}]}
+        with tempfile.TemporaryDirectory() as d:
+            path = str(Path(d) / "score.json")
+            with mock.patch.object(score_detector, "log"):
+                score_detector.save_match_log(2, 1, path, flow=flow)
+            self.assertEqual(json.loads(Path(path).read_text(encoding="utf-8"))["flow"], flow)
+            session = MatchSession.open()
+            session.score_log_path = path
+            post_match._load_score(session)
+        self.assertEqual(session.flow, flow)
+        self.assertEqual(session.to_dict()["flow"], flow)
+
+    def test_empty_flow_is_not_written(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from ravens_record_core.detectors import score_detector
+        with tempfile.TemporaryDirectory() as d:
+            path = str(Path(d) / "score.json")
+            with mock.patch.object(score_detector, "log"):
+                score_detector.save_match_log(2, 0, path, flow={"v": 1, "rounds": []})
+            self.assertNotIn("flow", json.loads(Path(path).read_text(encoding="utf-8")))
+
+    def test_recorder_throttles_and_survives_errors(self):
+        from ravens_record_core.detectors import score_detector
+        rec = score_detector.SingleFlowRecorder()
+        calls = []
+        rec._flow = mock.Mock(observe=mock.Mock(side_effect=lambda t, f: calls.append(t) or (_ for _ in ()).throw(ValueError("x"))))
+        with mock.patch.object(score_detector, "log"):
+            for i in range(20):
+                rec.observe(i * 0.25, np.zeros((2, 2, 3), np.uint8))
+        self.assertEqual(len(calls), score_detector.SingleFlowRecorder.MAX_ERRORS)  # 0.5 秒おき・5 回失敗で止まる

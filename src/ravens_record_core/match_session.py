@@ -90,6 +90,8 @@ class MatchSession:
     score_my:       Optional[int] = field(default=None, init=False)
     score_enemy:    Optional[int] = field(default=None, init=False)
     score_log_path: Optional[str] = field(default=None, init=False)
+    # 試合の流れ（ラウンドごとの AP・衝撃値の推移とスタッガー。single_flow の finish()。読めなければ None。v2.4.3〜）
+    flow:           Optional[dict] = field(default=None, init=False)
 
     # --- 未実装フィールド（Phase 3: レート・昇格戦）---
     rate_before:             Optional[int]  = field(default=None, init=False)
@@ -325,6 +327,7 @@ class MatchSession:
             "promotion_wins_after":    self.promotion_wins_after,
             "promotion_matches_after": self.promotion_matches_after,
             "score_log_path":          self.score_log_path,
+            "flow":                    self.flow,
         }
 
     def to_log_dict(self) -> dict:

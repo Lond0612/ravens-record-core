@@ -317,7 +317,8 @@ def check_image(path: str) -> None:
 import argparse
 
 
-def save_match_log(my_score: int, enemy_score: int, output_path: str = None, basis: str = "boxes") -> str:
+def save_match_log(my_score: int, enemy_score: int, output_path: str = None, basis: str = "boxes",
+                   flow: Optional[dict] = None) -> str:
     """要件3.3: 試合終了時にJSON形式のログファイルをローカルに保存する
 
     basis: スコアの根拠（boxes: マスの判定 / result_screen: リザルト画面 / end_banner: 試合の終わりの帯）。
@@ -329,6 +330,8 @@ def save_match_log(my_score: int, enemy_score: int, output_path: str = None, bas
         "enemy_score": enemy_score,
         "basis": basis,
     }
+    if flow and flow.get("rounds"):
+        data["flow"] = flow  # 試合の流れ（AP・衝撃値の推移。single_flow）
 
     if output_path:
         path = output_path
@@ -447,6 +450,38 @@ class WindowTimeTracker:
                 pass
 
 
+FLOW_INTERVAL_SEC = 0.5  # 試合の流れを読む間隔
+
+
+class SingleFlowRecorder:
+    """試合の流れ（single_flow.SingleFlow）を、スコアの判定の邪魔にならないように読む。
+    FLOW_INTERVAL_SEC ごとに 1 回だけ読み、失敗しても（読み取りの例外など）スコアの判定は続ける。続けて失敗したら止める"""
+    MAX_ERRORS = 5
+
+    def __init__(self):
+        from ravens_record_core.detectors.single_flow import SingleFlow
+        self._flow = SingleFlow()
+        self._last = 0.0
+        self._errors = 0
+
+    def observe(self, now: float, frame) -> None:
+        if self._errors >= self.MAX_ERRORS or frame is None or now - self._last < FLOW_INTERVAL_SEC:
+            return
+        self._last = now
+        try:
+            self._flow.observe(now, frame)
+        except Exception as e:
+            self._errors += 1
+            log(f"[試合の流れ] 読み取りに失敗しました（{self._errors} 回目）: {e!r}")
+
+    def finish(self) -> Optional[dict]:
+        try:
+            return self._flow.finish()
+        except Exception as e:
+            log(f"[試合の流れ] まとめられませんでした: {e!r}")
+            return None
+
+
 def main(argv: list[str] | None = None) -> None:
     from ravens_record_core.system import lowload
     lowload.apply()  # 子プロセスとして起動されたとき、自分にも負荷を下げる設定をする
@@ -501,6 +536,8 @@ def main(argv: list[str] | None = None) -> None:
     last_log_time = 0.0
 
     window_time = WindowTimeTracker(window_time_path(args.output) if args.output else None)
+    # 試合の流れ（左右の欄の AP・衝撃値と残り時間。v2.4.3〜）。スコアの判定とは別に、FLOW_INTERVAL_SEC ごとに読む
+    flow = SingleFlowRecorder()
 
     try:
         with mss.MSS() as sct:
@@ -591,7 +628,7 @@ def main(argv: list[str] | None = None) -> None:
 
                     if (latched_my_score, latched_enemy_score) in MATCH_END_COMBINATIONS:
                         if not is_in_duplicate_window:
-                            save_match_log(latched_my_score, latched_enemy_score, args.output)
+                            save_match_log(latched_my_score, latched_enemy_score, args.output, flow=flow.finish())
                             last_log_time = loop_start
 
                         logger.emit("score_confirmed",
@@ -603,6 +640,7 @@ def main(argv: list[str] | None = None) -> None:
 
                     # --- 試合の終わりの帯・リザルト画面（マスで試合の終わりのスコアに届かないまま終わったときの補い） ---
                     view = frame2 if frame2 is not None else frame
+                    flow.observe(loop_start, view)
                     if loop_start - last_recent >= RECENT_INTERVAL_SEC:
                         last_recent = loop_start
                         recent_seq += 1
@@ -615,7 +653,7 @@ def main(argv: list[str] | None = None) -> None:
                     if decided is not None and decided[:2] != end_saved:
                         my_final, enemy_final, basis = decided
                         save_match_log(my_final, enemy_final, args.output,
-                                       basis="result_screen" if basis == "リザルト画面" else "end_banner")
+                                       basis="result_screen" if basis == "リザルト画面" else "end_banner", flow=flow.finish())
                         end_saved, end_saved_at = (my_final, enemy_final), loop_start
                         logger.emit("score_confirmed",
                                     f"[最終スコア確定] {basis}から、最終スコアを {my_final}-{enemy_final} と判断しました"

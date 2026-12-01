@@ -124,6 +124,8 @@ def _load_score(match_session: MatchSession) -> str | None:
             score_data = json.load(f)
             match_session.score_my = score_data.get("my_score")
             match_session.score_enemy = score_data.get("enemy_score")
+            flow = score_data.get("flow")
+            match_session.flow = flow if isinstance(flow, dict) and flow.get("rounds") else None
             return score_data.get("basis")
     except Exception as e:
         log(f"[エラー] スコアログの読み込みに失敗しました: {e}")
