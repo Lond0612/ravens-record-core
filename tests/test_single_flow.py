@@ -1,0 +1,174 @@
+"""シングル戦の試合の流れ（single_flow）: HUD の読み取りを差し替えて、ラウンド分け・外れ値・スタッガー・負け判定を確かめる（画面は使わない）"""
+
+from __future__ import annotations
+
+import unittest
+from unittest import mock
+
+import numpy as np
+
+from ravens_record_core.detectors import single_flow
+from ravens_record_core.detectors.single_flow import SingleFlow
+
+
+def _step(
+    t: float,
+    timer: int | None,
+    own_ap: float | None = 100.0,
+    opp_ap: float | None = 100.0,
+    own_imp: float | None = 0.0,
+    opp_imp: float | None = 0.0,
+) -> dict:
+    bars = {"own": {"ap": own_ap, "imp": own_imp}, "opp": {"ap": opp_ap, "imp": opp_imp}}
+    return {"t": t, "timer": timer, "bars": bars}
+
+
+def _run(steps: list[dict]) -> dict:
+    """steps の順に SingleFlow.observe を呼び、finish() の結果を返す"""
+    cur: dict = {}
+    frame = np.zeros((4, 4, 3), np.uint8)
+    with (
+        mock.patch.object(single_flow.team_hud, "to_1080", side_effect=lambda f: f),
+        mock.patch.object(single_flow.single_hud, "read_timer", side_effect=lambda f, max_sec=300: cur.get("timer")),
+        mock.patch.object(single_flow.single_hud, "read_bars", side_effect=lambda f: cur.get("bars")),
+    ):
+        flow = SingleFlow()
+        for st in steps:
+            cur.clear()
+            cur.update(st)
+            flow.observe(st["t"], frame)
+        return flow.finish()
+
+
+class SingleFlowRoundsTest(unittest.TestCase):
+    def test_splits_two_rounds_by_timer_jump_and_drops_short_round(self):
+        steps = [
+            # 3 秒分だけの短いノイズ: 5 秒分未満なので捨てられる（次で残り時間が 170 → 180 へ増える）
+            *[_step(float(i), 172 - i) for i in range(3)],
+            # ラウンド 1: 残り 180 → 172（9 秒分）、最後に相手 AP が 0
+            *[_step(10.0 + i, 180 - i, own_ap=85.0, opp_ap=100.0 - i * 10.0) for i in range(7)],
+            _step(17.0, 173, own_ap=85.0, opp_ap=1.0),
+            _step(18.0, 172, own_ap=85.0, opp_ap=0.0),
+            # ラウンド 2: 残り時間が 172 → 180 へ 5 秒以上増えたため別ラウンド、最後に自分 AP が 0
+            *[_step(30.0 + i, 180 - i, own_ap=60.0, opp_ap=70.0) for i in range(5)],
+            _step(35.0, 175, own_ap=0.0, opp_ap=70.0),
+        ]
+        out = _run(steps)
+        self.assertEqual(out["v"], 1)
+        self.assertEqual(len(out["rounds"]), 2)
+        r1, r2 = out["rounds"]
+        self.assertEqual((r1["n"], r1["limit"], r1["start_t"], r1["loser"]), (1, 180, 10.0, "opp"))
+        self.assertEqual((r2["n"], r2["limit"], r2["start_t"], r2["loser"]), (2, 180, 30.0, "own"))
+
+    def test_splits_rounds_by_eight_second_unread_gap(self):
+        steps = [
+            # ラウンド 1: 6 秒分
+            *[_step(float(i), 180 - i) for i in range(6)],
+            # 8 秒間（t=6..13）タイマーが読めない → t=14 で新ラウンド
+            *[_step(float(t), None) for t in range(6, 14)],
+            *[_step(14.0 + i, 166 - i) for i in range(6)],
+        ]
+        out = _run(steps)
+        self.assertEqual(len(out["rounds"]), 2)
+        self.assertEqual(out["rounds"][0]["limit"], 180)
+        self.assertEqual(out["rounds"][1]["limit"], 166)
+        self.assertEqual(out["rounds"][1]["start_t"], 14.0)
+
+    def test_seven_second_gap_stays_in_same_round(self):
+        steps = [
+            *[_step(float(i), 180 - i) for i in range(6)],
+            # 7 秒間（t=6..12）だけ読めない → t=13 は 7 秒差なので同じラウンドのまま
+            *[_step(float(t), None) for t in range(6, 13)],
+            *[_step(13.0 + i, 167 - i) for i in range(5)],
+        ]
+        out = _run(steps)
+        self.assertEqual(len(out["rounds"]), 1)
+        self.assertEqual(len(out["rounds"][0]["samples"]), 11)
+
+
+class SingleFlowProcessingTest(unittest.TestCase):
+    def test_aggregates_per_second_ap_median_and_imp_max(self):
+        steps = [
+            # 経過 0 秒（残り 180）に 4 標本
+            _step(10.00, 180, own_ap=80.0, opp_ap=100.0, own_imp=10.0, opp_imp=0.0),
+            _step(10.25, 180, own_ap=82.0, opp_ap=98.0, own_imp=45.0, opp_imp=20.0),
+            _step(10.50, 180, own_ap=84.0, opp_ap=96.0, own_imp=88.6, opp_imp=15.0),
+            _step(10.75, 180, own_ap=100.0, opp_ap=94.0, own_imp=5.0, opp_imp=5.0),
+            # 残りの 4 秒分（合計 5 秒分にする）
+            *[_step(11.0 + i, 179 - i, own_ap=83.0, opp_ap=90.0) for i in range(4)],
+        ]
+        out = _run(steps)
+        r = out["rounds"][0]
+        self.assertEqual(r["start_t"], 10.0)
+        # own_ap 中央値 = 83.0、opp_ap 中央値 = 97.0、own_imp 最大値 = 88.6 → 89、opp_imp 最大値 = 20
+        self.assertEqual(r["samples"][0], [0, 83, 97, 89, 20])
+
+    def test_replaces_ap_outlier_when_neighbors_are_close(self):
+        # 2 秒目（50）は前後（100, 98）から 15 以上離れ、前後差が 2（<= 5）なので平均 99 に置きかわる
+        # 5 秒目（50）は前後（98, 70）の差が 28（> 5）なので置きかわらない
+        own_aps = [100.0, 100.0, 50.0, 98.0, 98.0, 50.0, 70.0, 70.0]
+        steps = [_step(float(i), 180 - i, own_ap=ap) for i, ap in enumerate(own_aps)]
+        out = _run(steps)
+        got = [row[1] for row in out["rounds"][0]["samples"]]
+        self.assertEqual(got, [100, 100, 99, 98, 98, 50, 70, 70])
+
+    def test_detects_stagger_and_merges_within_three_seconds(self):
+        steps = [
+            _step(0.0, 180, opp_imp=20.0, own_imp=0.0),
+            _step(1.0, 179, opp_imp=85.0, own_imp=0.0),
+            _step(1.5, 178, opp_imp=5.0, own_imp=0.0),   # 0.5 秒で 85 → 5: 経過 2 秒でスタッガー
+            # 同じ側で 3 秒以内（t=3.5、差 2.0 秒）の連続は 1 つにまとめる
+            _step(2.5, 177, opp_imp=50.0, own_imp=0.0),
+            _step(3.0, 177, opp_imp=90.0, own_imp=0.0),
+            _step(3.5, 176, opp_imp=5.0, own_imp=0.0),
+            # 3 秒より後（t=5.5、差 4.0 秒）なら 2 回目として残る
+            _step(4.5, 175, opp_imp=50.0, own_imp=60.0),
+            _step(5.0, 175, opp_imp=88.0, own_imp=90.0),
+            _step(5.5, 174, opp_imp=3.0, own_imp=60.0),  # 相手: 経過 6 秒で 2 回目のスタッガー
+            # 自分は 90 → 2.0 秒後に 5（1.5 秒超）なのでスタッガーにしない
+            _step(6.0, 173, opp_imp=0.0, own_imp=40.0),
+            _step(7.0, 172, opp_imp=0.0, own_imp=5.0),
+        ]
+        out = _run(steps)
+        self.assertEqual(out["rounds"][0]["events"], [["stagger", 2, "opp"], ["stagger", 6, "opp"]])
+
+    def test_single_frame_impact_spike_is_smoothed(self):
+        """前後が近い値のまま 1 標本だけ跳ねた衝撃値（爆発の光など）は、山にしない"""
+        imps = [20.0, 22.0, 100.0, 21.0, 20.0, 20.0, 20.0, 20.0]
+        steps = [_step(float(i), 180 - i, opp_imp=v) for i, v in enumerate(imps)]
+        out = _run(steps)
+        self.assertEqual(max(row[4] for row in out["rounds"][0]["samples"]), 22)
+
+    def test_timer_misread_does_not_split_round(self):
+        """残り時間の 1 回だけの読み違い（34 → 23 → 33）では、ラウンドを分けない"""
+        rems = [40, 39, 38, 37, 36, 35, 34, 23, 33, 32, 31]
+        steps = [_step(float(i), r) for i, r in enumerate(rems)]
+        out = _run(steps)
+        self.assertEqual(len(out["rounds"]), 1)
+        self.assertNotIn(17, [row[0] for row in out["rounds"][0]["samples"]])
+
+    def test_loser_none_on_double_ko_or_timeout(self):
+        double_ko = [
+            *[_step(float(i), 180 - i, own_ap=50.0, opp_ap=50.0) for i in range(4)],
+            _step(4.0, 176, own_ap=0.0, opp_ap=1.0),
+        ]
+        self.assertIsNone(_run(double_ko)["rounds"][0]["loser"])
+
+        timeout = [_step(float(i), 180 - i, own_ap=40.0, opp_ap=60.0) for i in range(6)]
+        self.assertIsNone(_run(timeout)["rounds"][0]["loser"])
+
+    def test_ignores_both_none_ap_and_keeps_one_sided_sample(self):
+        steps = [
+            _step(0.0, 180, own_ap=None, opp_ap=None),           # 両方 None: 標本として使わない
+            _step(1.0, 179, own_ap=100.0, opp_ap=None, own_imp=10.0, opp_imp=None),
+            *[_step(2.0 + i, 178 - i, own_ap=90.0, opp_ap=80.0) for i in range(4)],
+        ]
+        out = _run(steps)
+        r = out["rounds"][0]
+        self.assertEqual(r["limit"], 179)
+        self.assertEqual(r["start_t"], 1.0)
+        self.assertEqual(r["samples"][0], [0, 100, None, 10, None])
+
+
+if __name__ == "__main__":
+    unittest.main()
