@@ -450,7 +450,7 @@ class WindowTimeTracker:
                 pass
 
 
-FLOW_INTERVAL_SEC = 0.5  # 試合の流れを読む間隔
+FLOW_INTERVAL_SEC = 0.25  # 試合の流れを読む間隔（スタッガーの赤が続くかを見るため。録画で確かめた間隔と同じ）
 
 
 class SingleFlowRecorder:
