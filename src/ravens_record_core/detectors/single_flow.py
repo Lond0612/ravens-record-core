@@ -10,7 +10,7 @@ finish() の返り値:
       {
         "n": 1,               # ラウンド番号（1 始まり。短すぎるラウンドを除いたあとで振る）
         "limit": 180,         # そのラウンドの最大の残り時間（秒）
-        "start_t": 1234.5,    # 経過 0 秒にあたる t（残り時間が limit だった最初の標本の t）
+        "start_t": 1234.5,    # 経過 0 秒にあたる t（残り時間が 1 減った変わり目から逆算。無ければ limit だった最初の標本の t）
         "samples": [[経過秒, 自分の AP, 相手の AP, 自分の衝撃値, 相手の衝撃値], ...],
         "events": [["stagger", 経過秒, "own" | "opp"], ...],
         "loser": "own" | "opp" | None,
@@ -144,13 +144,32 @@ def _round_int(v: Optional[float]) -> Optional[int]:
     return int(round(v)) if v is not None else None
 
 
+START_TICK_GAP_SEC = 0.6  # 残り時間が 1 減った変わり目として使う、前後の標本の間の上限
+START_TICKS = 5           # 0 秒目を出すのに使う、はじめの変わり目の数（中央の値を使う）
+
+
+def _start_from_ticks(raw: list[_RawSample], limit: int) -> float:
+    """経過 0 秒にあたる t。ラウンドの始めは残り時間が limit のまま数秒止まるので、最初に limit を読んだ時刻ではなく、
+    残り時間が 1 減った変わり目（r に変わった瞬間 = 経過 limit - r 秒）から逆算する（はじめの数か所の中央の値）。
+    変わり目が無ければ、残り時間が limit だった最初の標本の t"""
+    starts = []
+    for prev, cur in zip(raw, raw[1:]):
+        if prev.rem - cur.rem == 1 and cur.t - prev.t <= START_TICK_GAP_SEC:
+            starts.append(cur.t - (limit - cur.rem))
+            if len(starts) >= START_TICKS:
+                break
+    if starts:
+        return float(sorted(starts)[len(starts) // 2])
+    return next(s.t for s in raw if s.rem == limit)
+
+
 def _build_round(raw: list[_RawSample], n: int) -> Optional[dict]:
     """1 ラウンド分の生標本をまとめる。経過秒ごとの標本が MIN_ROUND_SAMPLES 未満なら None"""
     if not raw:
         return None
     raw = _smooth_impacts(raw)
     limit = max(s.rem for s in raw)
-    start_t = next(s.t for s in raw if s.rem == limit)
+    start_t = _start_from_ticks(raw, limit)
 
     by_sec: dict[int, list[_RawSample]] = {}
     for s in raw:

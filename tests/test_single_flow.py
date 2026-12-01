@@ -132,6 +132,17 @@ class SingleFlowProcessingTest(unittest.TestCase):
         out = _run(steps)
         self.assertEqual(out["rounds"][0]["events"], [["stagger", 2, "opp"], ["stagger", 6, "opp"]])
 
+    def test_start_t_from_first_timer_ticks(self):
+        """ラウンドの始めに残り時間が limit のまま止まっていても、0 秒目は減り始めた変わり目から逆算する"""
+        steps = [_step(10.0 + i * 0.25, 120) for i in range(12)]  # 10.0〜12.75 は 2:00 のまま
+        t = 13.0
+        for rem in range(119, 110, -1):  # 13.0 秒に 1:59 へ変わる → 0 秒目は 12.0
+            for k in range(4):
+                steps.append(_step(t + k * 0.25, rem))
+            t += 1.0
+        out = _run(steps)
+        self.assertEqual(out["rounds"][0]["start_t"], 12.0)
+
     def test_single_frame_impact_spike_is_smoothed(self):
         """前後が近い値のまま 1 標本だけ跳ねた衝撃値（爆発の光など）は、山にしない"""
         imps = [20.0, 22.0, 100.0, 21.0, 20.0, 20.0, 20.0, 20.0]
@@ -212,7 +223,8 @@ class FlowInScoreLogTest(unittest.TestCase):
         rec = score_detector.SingleFlowRecorder()
         calls = []
         rec._flow = mock.Mock(observe=mock.Mock(side_effect=lambda t, f: calls.append(t) or (_ for _ in ()).throw(ValueError("x"))))
-        with mock.patch.object(score_detector, "log"):
+        with mock.patch.object(score_detector, "log"), mock.patch.object(score_detector.time, "time", return_value=1764550000.0):
             for i in range(20):
                 rec.observe(i * 0.25, np.zeros((2, 2, 3), np.uint8))
         self.assertEqual(len(calls), score_detector.SingleFlowRecorder.MAX_ERRORS)  # 0.5 秒おき・5 回失敗で止まる
+        self.assertEqual(calls[0], 1764550000.0)  # 流れには time.time() の時刻を渡す
