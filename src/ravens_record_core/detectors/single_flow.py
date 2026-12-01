@@ -57,6 +57,17 @@ STAGGER_DEAD_AP = 2.0         # 赤くなった直後（STAGGER_DEAD_SEC 以内�
 STAGGER_DEAD_SEC = 0.5        # （スタッガーのあとに撃破されたものは、スタッガーとして残す）
 STAGGER_IMP = 100.0           # スタッガー中の衝撃値（グラフでは満タンのまま）
 
+# TA・PA（パルスアーマー）: 衝撃値のバーが水色になる（満タンから中央へ縮んで消える）。AP が空なら TA、残っていれば PA（任意で使う）。
+# （2026-12-01、11/30 の録画で確かめた）
+ARMOR_START = 0.6     # 水色がこの割合以上になったら始まり（始まりは満タン近く。縮んでいく途中の始まりは ARMOR_MERGE_SEC でまとめる）
+ARMOR_KEEP = 0.08      # この割合以上の水色が続く間は、同じ TA・PA（縮んでいくため）
+ARMOR_END_MISSES = 3   # 水色が無い標本がこの数続いたら終わり
+ARMOR_MIN_SEC = 0.75   # 水色がこの秒数以上続いたものだけ（景色の一瞬の水色を除く）
+ARMOR_AP_MIN = 0.5     # 始まりの AP（中央の値）がこれより大きければ PA、以下なら TA（TA の間は AP のバーが空になる）
+ARMOR_AP_SAMPLES = 4   # 始まりの AP を見る標本の数
+ARMOR_IMP_MAX = 3.0    # 水色の間に、黄〜橙の衝撃値がこれより多く見える標本が半分を超えたら、景色が水色に光っただけ
+ARMOR_MERGE_SEC = 10.0  # 同じ側で、この秒数以内に続いた同じ種類は 1 つにまとめる（PA は 10 秒続く）
+
 # ラウンドの負け（最後の 3 標本で AP がこれ以下の側）
 LOSER_TAIL = 3
 LOSER_AP_MAX = 2.0
@@ -74,6 +85,8 @@ class _RawSample:
     opp_red: bool = False
     own_red_bg: bool = False  # そのとき枠の行まで赤い（後ろの赤い景色が透けている）
     opp_red_bg: bool = False
+    own_blue: float = 0.0     # 衝撃値のバーが水色の割合（TA・PA）
+    opp_blue: float = 0.0
 
 
 def _median_or_none(vals: list[float]) -> Optional[float]:
@@ -115,7 +128,8 @@ def _smooth_impacts(raw: list[_RawSample]) -> list[_RawSample]:
         return out
     own = despike([s.own_imp for s in raw])
     opp = despike([s.opp_imp for s in raw])
-    return [_RawSample(s.t, s.rem, s.own_ap, s.opp_ap, own[i], opp[i], s.own_red, s.opp_red, s.own_red_bg, s.opp_red_bg)
+    return [_RawSample(s.t, s.rem, s.own_ap, s.opp_ap, own[i], opp[i], s.own_red, s.opp_red, s.own_red_bg, s.opp_red_bg,
+                       s.own_blue, s.opp_blue)
             for i, s in enumerate(raw)]
 
 
@@ -145,12 +159,17 @@ def _stagger_span(raw: list[_RawSample], side: str, i0: int) -> tuple[int, bool]
     return end, ok
 
 
-def _apply_staggers(raw: list[_RawSample], limit: int) -> tuple[list[_RawSample], list[list]]:
+def _elapsed(t: float, start_t: float) -> float:
+    """出来事の時刻: ラウンドの 0 秒目からの経過秒（0.1 秒まで。残り時間の整数の秒だと、最大 1 秒ずれるため）"""
+    return round(max(0.0, t - start_t), 1)
+
+
+def _apply_staggers(raw: list[_RawSample], start_t: float) -> tuple[list[_RawSample], list[list]]:
     """まとめる前の標本から、側ごとにスタッガーを拾う: STAGGER_HIGH 以上だったあと STAGGER_AFTER_HIGH_SEC 以内に
     バー全体が赤くなり、その赤が STAGGER_MIN_SEC 以上続き、景色が透けているだけでなく、撃破されてもいないとき。
     スタッガー中の衝撃値は STAGGER_IMP にした標本の列と、出来事の列を返す"""
     imps = {"own": [s.own_imp for s in raw], "opp": [s.opp_imp for s in raw]}
-    events: list[tuple[int, str]] = []
+    events: list[tuple[float, str]] = []
     for side in ("own", "opp"):
         vals = imps[side]
         last_high_t: Optional[float] = None
@@ -162,7 +181,7 @@ def _apply_staggers(raw: list[_RawSample], limit: int) -> tuple[list[_RawSample]
                 end, ok = _stagger_span(raw, side, i)
                 last_high_t = None
                 if ok:
-                    events.append((limit - s.rem, side))
+                    events.append((_elapsed(s.t, start_t), side))
                     for j in range(i, end):
                         vals[j] = STAGGER_IMP
                     i = end
@@ -170,10 +189,45 @@ def _apply_staggers(raw: list[_RawSample], limit: int) -> tuple[list[_RawSample]
             if vals[i] is not None and vals[i] >= STAGGER_HIGH and not red:
                 last_high_t = s.t
             i += 1
-    out = [_RawSample(s.t, s.rem, s.own_ap, s.opp_ap, imps["own"][i], imps["opp"][i], s.own_red, s.opp_red, s.own_red_bg, s.opp_red_bg)
+    out = [_RawSample(s.t, s.rem, s.own_ap, s.opp_ap, imps["own"][i], imps["opp"][i], s.own_red, s.opp_red, s.own_red_bg, s.opp_red_bg,
+                      s.own_blue, s.opp_blue)
            for i, s in enumerate(raw)]
     events.sort(key=lambda e: (e[0], 0 if e[1] == "own" else 1))
     return out, [["stagger", sec, side] for sec, side in events]
+
+
+def _armor_events(raw: list[_RawSample], start_t: float) -> list[tuple[float, str, str]]:
+    """TA・PA の始まり [(経過秒, "ta" | "pa", 側)]。衝撃値のバーが水色になり（ARMOR_START 以上）、ARMOR_MIN_SEC 以上続いたもの。
+    始まりの AP が残っていれば PA、空なら TA"""
+    out: list[tuple[float, str, str]] = []
+    for side in ("own", "opp"):
+        i = 0
+        while i < len(raw):
+            blue = raw[i].own_blue if side == "own" else raw[i].opp_blue
+            if blue < ARMOR_START:
+                i += 1
+                continue
+            start, misses, end = i, 0, i + 1
+            for j in range(i + 1, len(raw)):
+                b = raw[j].own_blue if side == "own" else raw[j].opp_blue
+                if b >= ARMOR_KEEP:
+                    misses, end = 0, j + 1
+                else:
+                    misses += 1
+                    if misses >= ARMOR_END_MISSES:
+                        break
+            span = raw[start:end]
+            imps = [(s.own_imp if side == "own" else s.opp_imp) for s in span]
+            yellow = sum(1 for v in imps if v is not None and v > ARMOR_IMP_MAX)
+            if raw[end - 1].t - raw[start].t >= ARMOR_MIN_SEC and yellow * 2 <= len(span):
+                aps = [a for a in ((s.own_ap if side == "own" else s.opp_ap) for s in raw[start:start + ARMOR_AP_SAMPLES]) if a is not None]
+                kind = "pa" if aps and float(np.median(aps)) > ARMOR_AP_MIN else "ta"
+                sec = _elapsed(raw[start].t, start_t)
+                prev = next((e for e in reversed(out) if e[1] == kind and e[2] == side), None)
+                if prev is None or sec - prev[0] > ARMOR_MERGE_SEC:
+                    out.append((sec, kind, side))
+            i = end
+    return out
 
 
 def _decide_loser(samples: list[list[Optional[int]]]) -> Optional[str]:
@@ -214,9 +268,11 @@ def _build_round(raw: list[_RawSample], n: int) -> Optional[dict]:
     if not raw:
         return None
     raw = _smooth_impacts(raw)
-    raw, events = _apply_staggers(raw, max(s.rem for s in raw))
     limit = max(s.rem for s in raw)
     start_t = _start_from_ticks(raw, limit)
+    raw, events = _apply_staggers(raw, start_t)
+    events = sorted(events + [[kind, sec, side] for sec, kind, side in _armor_events(raw, start_t)],
+                    key=lambda e: (e[1], 0 if e[2] == "own" else 1, e[0]))
 
     by_sec: dict[int, list[_RawSample]] = {}
     for s in raw:
@@ -314,6 +370,8 @@ class SingleFlow:
             opp_red=bool(opp_bar.get("red")),
             own_red_bg=bool(own_bar.get("red_bg")),
             opp_red_bg=bool(opp_bar.get("red_bg")),
+            own_blue=float(own_bar.get("blue") or 0.0),
+            opp_blue=float(opp_bar.get("blue") or 0.0),
         ))
         self._last_rem = int(rem)
         self._last_t = float(t)

@@ -68,6 +68,27 @@ def _bar_hsv(f: np.ndarray, x0: int, x1: int, y: int) -> np.ndarray:
     return cv2.cvtColor(row[np.newaxis, :, :], cv2.COLOR_BGR2HSV)[0]
 
 
+def _blue_ratio(hsv: np.ndarray) -> float:
+    """上のバーのうち、水色（TA・PA のときの色。team_hud の TA の色と同じ）の割合"""
+    uh, us, uv = hsv[:, 0], hsv[:, 1], hsv[:, 2]
+    return float(((uh >= team_hud.TA_HUE[0]) & (uh <= team_hud.TA_HUE[1])
+                  & (us >= team_hud.TA_SAT[0]) & (us <= team_hud.TA_SAT[1])
+                  & (uv >= team_hud.TA_VAL_MIN)).mean())
+
+
+def _read_blue(f: np.ndarray, side: str, ap_y: int) -> float:
+    """衝撃値のバーが水色の割合（0〜1）。TA（AP が空）・PA（パルスアーマー。AP は残る）のとき、衝撃値の代わりに水色になり、
+    満タンから中央へ縮んで消える。どちらかは、AP と合わせて single_flow が決める"""
+    x0, x1 = team_hud.TA_BAR_X[side]
+    h = f.shape[0]
+    best = 0.0
+    for dy in IMP_SEARCH_DY:
+        uy = ap_y - IMP_OFFSET_Y + dy
+        if 0 <= uy and uy + team_hud.TA_BAR_H <= h:
+            best = max(best, _blue_ratio(_bar_hsv(f, x0, x1, uy)))
+    return round(best, 2)
+
+
 def _is_ta_bar(hsv: np.ndarray) -> bool:
     """上のバーが TA（ターミナルアーマー）の色か"""
     uh, us, uv = hsv[:, 0], hsv[:, 1], hsv[:, 2]
@@ -256,7 +277,8 @@ def read_bars(f: np.ndarray) -> Optional[dict[str, dict[str, Optional[float]]]]:
         red, red_bg = _read_red(f, side, ap_y) if ap_y is not None else (False, False)
         if red and imp is not None and imp >= RED_IMP_MAX:
             red, red_bg = False, False  # 満タン近くの濃い橙を、赤と取り違えない（スタッガー中は黄〜橙の帯が無い）
-        out[side] = {"ap": ap, "imp": imp, "red": red, "red_bg": red_bg}
+        blue = _read_blue(f, side, ap_y) if ap_y is not None else 0.0
+        out[side] = {"ap": ap, "imp": imp, "red": red, "red_bg": red_bg, "blue": blue}
     return out
 
 

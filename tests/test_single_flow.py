@@ -21,9 +21,10 @@ def _step(
     own_red: bool = False,
     opp_red: bool = False,
     opp_red_bg: bool = False,
+    opp_blue: float = 0.0,
 ) -> dict:
     bars = {"own": {"ap": own_ap, "imp": own_imp, "red": own_red},
-            "opp": {"ap": opp_ap, "imp": opp_imp, "red": opp_red, "red_bg": opp_red_bg}}
+            "opp": {"ap": opp_ap, "imp": opp_imp, "red": opp_red, "red_bg": opp_red_bg, "blue": opp_blue}}
     return {"t": t, "timer": timer, "bars": bars}
 
 
@@ -148,6 +149,29 @@ class SingleFlowProcessingTest(unittest.TestCase):
         """赤が一瞬（0.75 秒未満）だけ・枠まで赤い（景色が透けている）ものは、スタッガーにしない"""
         self.assertEqual(_run(self._stagger_steps(red_count=2))["rounds"][0]["events"], [])
         self.assertEqual(_run(self._stagger_steps(red_bg=True))["rounds"][0]["events"], [])
+
+    def _armor_steps(self, ap=60.0, blue_count=12, imp=None):
+        """相手の衝撃値のバーが t=3.0 から水色（満タンから縮む）になる"""
+        steps = [_step(i * 0.25, 180 - int(i * 0.25), opp_imp=10.0) for i in range(12)]
+        for k in range(blue_count):
+            t = 3.0 + k * 0.25
+            steps.append(_step(t, 180 - int(t), opp_ap=ap, opp_imp=imp, opp_blue=max(0.1, 0.95 - k * 0.05)))
+        for k in range(8):
+            t = 3.0 + blue_count * 0.25 + k * 0.25
+            steps.append(_step(t, 180 - int(t), opp_ap=ap, opp_imp=0.0))
+        return steps
+
+    def test_pa_when_blue_and_ap_remains(self):
+        """衝撃値のバーが水色になり、AP が残っていれば PA（時刻は 0 秒目からの経過秒、0.1 秒まで）"""
+        self.assertEqual(_run(self._armor_steps())["rounds"][0]["events"], [["pa", 3.0, "opp"]])
+
+    def test_ta_when_blue_and_ap_empty(self):
+        self.assertEqual(_run(self._armor_steps(ap=0.0))["rounds"][0]["events"], [["ta", 3.0, "opp"]])
+
+    def test_short_blue_or_blue_with_impact_is_not_armor(self):
+        """水色が一瞬だけ・水色の間も黄色の衝撃値が見える（景色が水色に光っただけ）は、PA・TA にしない"""
+        self.assertEqual(_run(self._armor_steps(blue_count=2))["rounds"][0]["events"], [])
+        self.assertEqual(_run(self._armor_steps(imp=12.0))["rounds"][0]["events"], [])
 
     def test_red_when_destroyed_is_not_stagger(self):
         """撃破されて（AP 0）赤くなったものは、スタッガーにしない"""

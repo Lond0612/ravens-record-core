@@ -115,7 +115,7 @@ class ReadBarsTest(unittest.TestCase):
 
     def test_no_bars_returns_none(self):
         out = single_hud.read_bars(_blank_1080())
-        self.assertEqual(out, {side: {"ap": None, "imp": None, "red": False, "red_bg": False} for side in ("own", "opp")})
+        self.assertEqual(out, {side: {"ap": None, "imp": None, "red": False, "red_bg": False, "blue": 0.0} for side in ("own", "opp")})
 
     def test_empty_ap_with_frame_distinguished_from_no_bar(self):
         # バーの枠が見えていて中身が暗い（AP 0）は 0.0、枠が無い側は None
