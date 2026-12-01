@@ -147,6 +147,10 @@ class Monitor:
             self._set_screen_mode("team")
             # チーム戦のロビー（v1.8〜）。ランクマッチ（SINGLE）の記録とは別の流れで記録する（monitor/team.py）
             run_team_lobby(ctx, self.screen)
+            # チーム戦の試合のあいだ（数分）は、ここに戻らず見出しを読まないので、読めた時刻を今にする。
+            # そうしないと、試合のあとロビーに戻るまでのロード画面で「見出しが読めない時間が続いた」とみなし、
+            # 対戦の種類をどちらでもない（オーバーレイを隠す）にしてしまう
+            self.last_header_at = time.monotonic()
             ctx.set_status("ac6_detected", "AC6を検出しました。ロビー画面を待機中です", "status.ac6Detected")
         elif current_mode == "TEAM":
             if self.detector_process is not None:
