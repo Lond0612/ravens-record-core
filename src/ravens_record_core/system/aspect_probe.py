@@ -42,27 +42,39 @@ def is_16_9(frame: Optional[np.ndarray]) -> bool:
     return abs(w / h - screencap.GAME_ASPECT) <= ASPECT_TOLERANCE
 
 
+def _near_16_9(frame: np.ndarray) -> bool:
+    """16:9 に近く、ゲームがウィンドウいっぱいに引き伸ばして描く画面（screencap.STRETCH_TOLERANCE）"""
+    h, w = frame.shape[:2]
+    return h > 0 and abs(w / h - screencap.GAME_ASPECT) <= screencap.STRETCH_TOLERANCE
+
+
 def is_unsupported(frame: Optional[np.ndarray]) -> bool:
-    """16:9 以外で、黒い帯を除いても 16:9 にならない画面（読み取りの範囲が合わない）"""
-    if frame is None or is_16_9(frame):
+    """16:9 以外で、黒い帯を除いても 16:9（またはそれに近い、引き伸ばして描く画面）にならない画面（読み取りの範囲が合わない）"""
+    if frame is None or is_16_9(frame) or _near_16_9(frame):
         return False
     area, _ = screencap.game_area(frame)
-    return not is_16_9(area)
+    return not (is_16_9(area) or _near_16_9(area))
 
 
 def samples_dir() -> Path:
     return paths.data_dir() / SAMPLES_DIR_NAME
 
 
-def done_marker(size: str) -> Path:
-    """その画面の大きさの見本は、もう要らない（送った・送らないと決まった）という印"""
+IN_MATCH_SCENE = "in_match"  # 試合中の画面（v2.4.3〜。横長の画面で、試合中の表示がどこに出るかを調べるため）
+
+
+def done_marker(size: str, scene: str = "") -> Path:
+    """その画面の大きさの見本は、もう要らない（送った・送らないと決まった）という印。
+    試合中の場面はあとから足したので、別の印にする（ほかの場面を送った大きさでも、試合中の画面はまだ集める）"""
+    if scene == IN_MATCH_SCENE:
+        return samples_dir() / f".done_{IN_MATCH_SCENE}_{size}"
     return samples_dir() / f".done_{size}"
 
 
-def mark_done(size: str) -> None:
+def mark_done(size: str, scene: str = "") -> None:
     folder = samples_dir()
     folder.mkdir(parents=True, exist_ok=True)
-    done_marker(size).write_text("", encoding="utf-8")
+    done_marker(size, scene).write_text("", encoding="utf-8")
 
 
 def observe(frame: Optional[np.ndarray], scene: str) -> None:
@@ -76,7 +88,7 @@ def observe(frame: Optional[np.ndarray], scene: str) -> None:
                 _logged = True
                 logger.log(f"[画面の比率] 16:9 ではない画面です（{size_text(frame)}）。読み取りがずれることがあります。"
                            f"調査用に、場面ごとの画面を {samples_dir()} に保存します")
-            if done_marker(size_text(frame)).exists():
+            if done_marker(size_text(frame), scene).exists():
                 return
             folder = samples_dir()
             folder.mkdir(parents=True, exist_ok=True)

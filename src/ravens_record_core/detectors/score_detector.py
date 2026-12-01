@@ -35,7 +35,7 @@ import win32gui
 
 from ravens_record_core import logger, paths
 from ravens_record_core.detectors import match_end
-from ravens_record_core.system import gamewindow, screencap
+from ravens_record_core.system import aspect_probe, gamewindow, screencap
 
 # 対象プロセスの実行ファイル名は Config.trigger_exe（paths.trigger_exe()）。
 # ウィンドウタイトルは言語設定等で変わりうるため、より安定するexe名で照合する。
@@ -450,6 +450,7 @@ class WindowTimeTracker:
                 pass
 
 
+IN_MATCH_PROBE_SEC = 75.0  # 監視を始めてからこの秒数のあと、試合中の画面を 1 回だけ見る（16:9 に合わない画面なら控えを保存。ロード・紹介の映像のあと）
 FLOW_INTERVAL_SEC = 0.25  # 試合の流れを読む間隔（スタッガーの赤が続くかを見るため。録画で確かめた間隔と同じ）
 
 
@@ -545,6 +546,7 @@ def main(argv: list[str] | None = None) -> None:
     window_time = WindowTimeTracker(window_time_path(args.output) if args.output else None)
     # 試合の流れ（左右の欄の AP・衝撃値と残り時間。v2.4.3〜）。スコアの判定とは別に、FLOW_INTERVAL_SEC ごとに読む
     flow = SingleFlowRecorder()
+    probe_at: Optional[float] = time.monotonic() + IN_MATCH_PROBE_SEC  # 試合中の画面を見る時刻（見たら None）
 
     try:
         with mss.MSS() as sct:
@@ -585,6 +587,9 @@ def main(argv: list[str] | None = None) -> None:
                     except Exception as e:
                         frame2 = None
                         log(f"[警告] もう一つの撮影に失敗しました: {e!r}")
+                    if probe_at is not None and frame2 is not None and loop_start >= probe_at:
+                        probe_at = None
+                        aspect_probe.observe(frame2, aspect_probe.IN_MATCH_SCENE)  # 黒い帯を除く前の画面
                     metrics2 = None
                     if frame2 is not None:
                         frame2, _ = screencap.game_area(frame2)  # 黒い帯の内側に対する割合でマスを探す

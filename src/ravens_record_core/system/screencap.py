@@ -606,6 +606,9 @@ def monitor_fallback_allowed(hwnd) -> bool:
 # 範囲から外れる。帯が真っ黒なときだけ、帯を除いた 16:9 の部分を返す（帯が黒くなければ、そのまま）。
 
 GAME_ASPECT = 16 / 9
+# 16:9 からこの差以内の画面（ウィンドウ表示で 1920x1061・1421x810 など）は、ゲームが黒い帯なしでウィンドウいっぱいに
+# 引き伸ばして描く（2026-12-01、届いた見本で、表示の位置の割合が 16:9 と同じだった）。全体を 16:9 として読めばよい
+STRETCH_TOLERANCE = 0.06
 _BAR_MIN_PX = 4          # これより細い差は、帯とみなさない
 _BAR_BRIGHT = 32         # これより明るい画素を、帯の外（ゲームの絵）とみなす
 _BAR_BRIGHT_RATIO = 0.002  # 帯の中で、明るい画素がこの割合未満なら、真っ黒の帯
@@ -791,7 +794,7 @@ def menu_area(img: Optional[np.ndarray]) -> tuple[Optional[np.ndarray], bool]:
     if trimmed or area is None or area.ndim != 3 or area.size == 0:
         return area, trimmed
     h, w = area.shape[:2]
-    if w / h > GAME_ASPECT + 0.02:
+    if w / h > GAME_ASPECT + STRETCH_TOLERANCE:  # 16:9 に近い横長は、引き伸ばして描いているので切り出さない
         content_w = int(round(h * GAME_ASPECT))
         x0 = (w - content_w) // 2
         return area[:, x0:x0 + content_w], True
