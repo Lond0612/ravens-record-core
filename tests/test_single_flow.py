@@ -129,7 +129,7 @@ class SingleFlowProcessingTest(unittest.TestCase):
         return steps
 
     def test_stagger_is_red_bar_after_near_full(self):
-        """満タン近く（80 以上）のあと、バー全体が赤い状態が 0.75 秒以上続いたらスタッガー。その間の衝撃値は 100"""
+        """直前に 60 以上たまったあと、バー全体が赤い状態が 0.75 秒以上続いたらスタッガー。その間の衝撃値は 100"""
         out = _run(self._stagger_steps())
         r = out["rounds"][0]
         self.assertEqual(r["events"], [["stagger", 3, "opp"]])
