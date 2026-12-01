@@ -45,13 +45,12 @@ OUTLIER_DIFF = 15.0
 OUTLIER_NEIGHBOR_MAX = 5.0
 
 # スタッガーの検出（まとめる前の標本で、側ごとに判定）
-# スタッガー: 衝撃値が満タン近く（橙）までたまったあと、バー全体が赤に変わった瞬間。赤いまま 3 秒ほどで空になる。
-# （満タン近くから一気に下がるだけなら、すぐに戻る分の衝撃が抜けただけ。後ろの赤い景色が透けて全体が赤く見えることもあるので、
-#   直前に満タン近くだったときだけスタッガーとみなす。2026-12-01、11/30 の録画で確かめた）
-STAGGER_HIGH = 60.0          # 直前にこれ以上たまっていて（最後の一発で 60〜70 台から一気に満タンになることがあるため 60。12/1 の録画で確かめた）、
-STAGGER_AFTER_HIGH_SEC = 1.5  # その時刻からこの秒数以内にバー全体が赤くなったらスタッガー
+# スタッガー: 衝撃値のバー全体が赤に変わった瞬間（赤く点滅しながら数秒で空になる）。
+# 一発で満タンになることがあるので、直前の衝撃値は見ない。後ろの赤い景色が透けて全体が赤く見えるものは、
+# 枠の行まで赤い・赤が途切れ途切れで短い、で除く（2026-12-01、11/28〜12/1 の録画 11 本で確かめた）
 STAGGER_END_MISSES = 2        # 赤くない標本がこの数続いたら、スタッガーが終わった
 STAGGER_MIN_SEC = 0.75        # 赤がこの秒数以上続いたときだけスタッガー（景色が一瞬透けただけのものを除く）
+STAGGER_MIN_REDS = 4          # 赤い標本がこの数以上あるときだけ（景色の赤い光は途切れ途切れで、0.25 秒おきに 3 つ以下だった）
 STAGGER_BG_MAX = 0.7          # 赤い標本のうち、枠の行まで赤い（景色が透けている）ものがこの割合を超えたら、スタッガーにしない
 STAGGER_DEAD_AP = 2.0         # 赤くなった直後（STAGGER_DEAD_SEC 以内）に、その側の AP がこれ以下なら、撃破されて赤くなっただけ
 STAGGER_DEAD_SEC = 0.5        # （スタッガーのあとに撃破されたものは、スタッガーとして残す）
@@ -155,7 +154,7 @@ def _stagger_span(raw: list[_RawSample], side: str, i0: int) -> tuple[int, bool]
             if misses >= STAGGER_END_MISSES:
                 break
     duration = raw[end - 1].t - raw[i0].t if end > i0 else 0.0
-    ok = not dead and reds > 0 and duration >= STAGGER_MIN_SEC and bgs / reds <= STAGGER_BG_MAX
+    ok = not dead and reds >= STAGGER_MIN_REDS and duration >= STAGGER_MIN_SEC and bgs / reds <= STAGGER_BG_MAX
     return end, ok
 
 
@@ -165,30 +164,26 @@ def _elapsed(t: float, start_t: float) -> float:
 
 
 def _apply_staggers(raw: list[_RawSample], start_t: float) -> tuple[list[_RawSample], list[list]]:
-    """まとめる前の標本から、側ごとにスタッガーを拾う: STAGGER_HIGH 以上だったあと STAGGER_AFTER_HIGH_SEC 以内に
-    バー全体が赤くなり、その赤が STAGGER_MIN_SEC 以上続き、景色が透けているだけでなく、撃破されてもいないとき。
+    """まとめる前の標本から、側ごとにスタッガーを拾う: 衝撃値のバー全体が赤くなり（スタッガー中の赤い点滅）、その赤が
+    STAGGER_MIN_SEC 以上・STAGGER_MIN_REDS 標本以上続き、景色が透けているだけでなく、撃破されてもいないとき。
+    直前の衝撃値は見ない（一発で満タンになることがあり、その前の値は当てにならない）。
     スタッガー中の衝撃値は STAGGER_IMP にした標本の列と、出来事の列を返す"""
     imps = {"own": [s.own_imp for s in raw], "opp": [s.opp_imp for s in raw]}
     events: list[tuple[float, str]] = []
     for side in ("own", "opp"):
         vals = imps[side]
-        last_high_t: Optional[float] = None
         i = 0
         while i < len(raw):
             s = raw[i]
-            red = s.own_red if side == "own" else s.opp_red
-            if red and last_high_t is not None and s.t - last_high_t <= STAGGER_AFTER_HIGH_SEC:
-                end, ok = _stagger_span(raw, side, i)
-                last_high_t = None
-                if ok:
-                    events.append((_elapsed(s.t, start_t), side))
-                    for j in range(i, end):
-                        vals[j] = STAGGER_IMP
-                    i = end
-                    continue
-            if vals[i] is not None and vals[i] >= STAGGER_HIGH and not red:
-                last_high_t = s.t
-            i += 1
+            if not (s.own_red if side == "own" else s.opp_red):
+                i += 1
+                continue
+            end, ok = _stagger_span(raw, side, i)
+            if ok:
+                events.append((_elapsed(s.t, start_t), side))
+                for j in range(i, end):
+                    vals[j] = STAGGER_IMP
+            i = max(end, i + 1)
     out = [_RawSample(s.t, s.rem, s.own_ap, s.opp_ap, imps["own"][i], imps["opp"][i], s.own_red, s.opp_red, s.own_red_bg, s.opp_red_bg,
                       s.own_blue, s.opp_blue)
            for i, s in enumerate(raw)]

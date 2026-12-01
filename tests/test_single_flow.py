@@ -128,8 +128,8 @@ class SingleFlowProcessingTest(unittest.TestCase):
             steps.append(_step(t, 180 - int(t), opp_ap=ap_after, opp_imp=0.0))
         return steps
 
-    def test_stagger_is_red_bar_after_near_full(self):
-        """直前に 60 以上たまったあと、バー全体が赤い状態が 0.75 秒以上続いたらスタッガー。その間の衝撃値は 100"""
+    def test_stagger_is_red_bar(self):
+        """バー全体が赤い状態が 0.75 秒以上（4 標本以上）続いたらスタッガー。その間の衝撃値は 100"""
         out = _run(self._stagger_steps())
         r = out["rounds"][0]
         self.assertEqual(r["events"], [["stagger", 3, "opp"]])
@@ -140,10 +140,17 @@ class SingleFlowProcessingTest(unittest.TestCase):
         out = _run(self._stagger_steps(red_count=0))
         self.assertEqual(out["rounds"][0]["events"], [])
 
-    def test_red_without_near_full_is_not_stagger(self):
-        """直前に満たていないのに赤い（後ろの赤い景色が透けている）は、スタッガーにしない"""
+    def test_red_after_low_impact_is_stagger(self):
+        """一発で満タンになることがあるので、直前の衝撃値が低くても、赤が続けばスタッガー"""
         out = _run(self._stagger_steps(before_imp=40.0))
-        self.assertEqual(out["rounds"][0]["events"], [])
+        self.assertEqual(out["rounds"][0]["events"], [["stagger", 3, "opp"]])
+
+    def test_three_red_samples_are_not_stagger(self):
+        """赤い標本が 3 つだけ（景色の赤い光が途切れ途切れに透けたもの）は、スタッガーにしない"""
+        reds = (3.0, 3.25, 3.75)  # 0.75 秒の幅に、赤が 3 つ（3.5 秒で 1 つ途切れる）
+        steps = [_step(st["t"], st["timer"], opp_imp=0.0, opp_red=True) if st["t"] in reds else st
+                 for st in self._stagger_steps(red_count=0)]
+        self.assertEqual(_run(steps)["rounds"][0]["events"], [])
 
     def test_short_red_or_background_red_is_not_stagger(self):
         """赤が一瞬（0.75 秒未満）だけ・枠まで赤い（景色が透けている）ものは、スタッガーにしない"""
