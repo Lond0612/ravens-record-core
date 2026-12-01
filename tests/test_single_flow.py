@@ -146,6 +146,14 @@ class SingleFlowProcessingTest(unittest.TestCase):
         self.assertEqual(r["events"], [["stagger", 3, "opp"]])
         self.assertEqual(next(row[4] for row in r["samples"] if row[0] == 3), 100)
 
+    def test_stagger_counts_red_time_not_samples(self):
+        """赤は標本の数ではなく秒で数える: 0.4 秒おき（試合中に読む間隔が長いとき）でも、赤が 1.5 秒続けばスタッガー"""
+        steps = [_step(i * 0.4, 180 - int(i * 0.4), opp_imp=10.0) for i in range(10)]  # 0〜3.6 秒
+        steps += [_step(4.0 + k * 0.4, 176 - int(k * 0.4), opp_ap=60.0, opp_imp=0.0, opp_red=True) for k in range(4)]  # 4.0〜5.2 秒
+        steps += [_step(5.6 + k * 0.4, 174 - int(k * 0.4), opp_ap=60.0, opp_imp=0.0) for k in range(10)]
+        events = _run(steps)["rounds"][0]["events"]
+        self.assertEqual([(e[0], e[2]) for e in events], [("stagger", "opp")])  # 時刻は 0 秒目の推定（0.4 秒おき）で少しずれる
+
     def test_quick_drop_without_red_is_not_stagger(self):
         """満タン近くから一気に下がっただけ（すぐに戻る衝撃が抜けただけ）は、スタッガーにしない"""
         out = _run(self._stagger_steps(red_count=0))

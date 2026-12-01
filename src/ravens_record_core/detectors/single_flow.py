@@ -50,7 +50,8 @@ OUTLIER_NEIGHBOR_MAX = 5.0
 # 枠の行まで赤い・赤が途切れ途切れで短い、で除く（2026-12-01、11/28〜12/1 の録画 11 本で確かめた）
 STAGGER_END_MISSES = 2        # 赤くない標本がこの数続いたら、スタッガーが終わった
 STAGGER_MIN_SEC = 0.75        # 赤がこの秒数以上続いたときだけスタッガー（景色が一瞬透けただけのものを除く）
-STAGGER_MIN_REDS = 4          # 赤い標本がこの数以上あるときだけ（景色の赤い光は途切れ途切れで、0.25 秒おきに 3 つ以下だった）
+STAGGER_MIN_RED_SEC = 0.95    # 赤い標本の数 × 読む間隔がこの秒数以上のときだけ（景色の赤い光は途切れ途切れで、0.25 秒おきに 3 つ以下だった。
+                              #   本物は 4 つ以上。試合中と録画で読む間隔が違っても同じ基準になるよう、数ではなく秒で数える）
 STAGGER_BG_MAX = 0.7          # 赤い標本のうち、枠の行まで赤い（景色が透けている）ものがこの割合を超えたら、スタッガーにしない
 STAGGER_DEAD_AP = 2.0         # 赤くなった直後（STAGGER_DEAD_SEC 以内）に、その側の AP がこれ以下なら、撃破されて赤くなっただけ
 STAGGER_DEAD_SEC = 1.0        # （AP のバーが減りきるまで少しかかるため 1 秒。録画 11 本で、スタッガーのあとに撃破されたものは
@@ -133,7 +134,13 @@ def _smooth_impacts(raw: list[_RawSample]) -> list[_RawSample]:
             for i, s in enumerate(raw)]
 
 
-def _stagger_span(raw: list[_RawSample], side: str, i0: int) -> tuple[int, bool, bool]:
+def _sample_interval(raw: list[_RawSample]) -> float:
+    """標本を読んだ間隔（秒。前後の差の中央の値）。2 つ未満なら 0.25"""
+    gaps = [b.t - a.t for a, b in zip(raw, raw[1:]) if b.t > a.t]
+    return float(np.median(gaps)) if gaps else 0.25
+
+
+def _stagger_span(raw: list[_RawSample], side: str, i0: int, interval: float = 0.25) -> tuple[int, bool, bool]:
     """i0 番目（赤くなった標本）から、赤が続く範囲の終わり（含まない）と、それがスタッガーとみなせるか、撃破されて赤くなったか"""
     reds = bgs = 0
     misses = 0
@@ -155,7 +162,8 @@ def _stagger_span(raw: list[_RawSample], side: str, i0: int) -> tuple[int, bool,
             if misses >= STAGGER_END_MISSES:
                 break
     duration = raw[end - 1].t - raw[i0].t if end > i0 else 0.0
-    ok = not dead and reds >= STAGGER_MIN_REDS and duration >= STAGGER_MIN_SEC and bgs / reds <= STAGGER_BG_MAX
+    ok = (not dead and reds > 0 and reds * interval >= STAGGER_MIN_RED_SEC and duration >= STAGGER_MIN_SEC
+          and bgs / reds <= STAGGER_BG_MAX)
     return end, ok, dead
 
 
@@ -166,11 +174,12 @@ def _elapsed(t: float, start_t: float) -> float:
 
 def _apply_staggers(raw: list[_RawSample], start_t: float) -> tuple[list[_RawSample], list[list]]:
     """まとめる前の標本から、側ごとにスタッガーを拾う: 衝撃値のバー全体が赤くなり（スタッガー中の赤い点滅）、その赤が
-    STAGGER_MIN_SEC 以上・STAGGER_MIN_REDS 標本以上続き、景色が透けているだけでなく、撃破されてもいないとき。
+    STAGGER_MIN_SEC 以上・赤い標本が STAGGER_MIN_RED_SEC 秒分以上続き、景色が透けているだけでなく、撃破されてもいないとき。
     直前の衝撃値は見ない（一発で満タンになることがあり、その前の値は当てにならない）。
     スタッガー中の衝撃値は STAGGER_IMP にした標本の列と、出来事の列を返す"""
     imps = {"own": [s.own_imp for s in raw], "opp": [s.opp_imp for s in raw]}
     events: list[tuple[float, str]] = []
+    interval = _sample_interval(raw)
     for side in ("own", "opp"):
         vals = imps[side]
         i = 0
@@ -179,7 +188,7 @@ def _apply_staggers(raw: list[_RawSample], start_t: float) -> tuple[list[_RawSam
             if not (s.own_red if side == "own" else s.opp_red):
                 i += 1
                 continue
-            end, ok, dead = _stagger_span(raw, side, i)
+            end, ok, dead = _stagger_span(raw, side, i, interval)
             if ok:
                 events.append((_elapsed(s.t, start_t), side))
                 for j in range(i, end):
