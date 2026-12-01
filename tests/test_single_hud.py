@@ -83,13 +83,24 @@ class ReadBarsTest(unittest.TestCase):
                 self.assertAlmostEqual(out["opp"]["ap"], 50.0, delta=2.5)
                 self.assertAlmostEqual(out["opp"]["imp"], 60.0, delta=2.5)
 
-    def test_reads_red_impact_both_hue_ends(self):
+    def test_orange_impact_is_counted(self):
+        """たまったときの橙も衝撃値として数える"""
         f = _blank_1080()
-        _draw_bars(f, "own", ap_pct=100, imp_pct=80, imp_color=COLOR_IMP_RED)
-        _draw_bars(f, "opp", ap_pct=100, imp_pct=80, imp_color=COLOR_IMP_RED_HIGH_H)
+        _draw_bars(f, "own", ap_pct=100, imp_pct=90, imp_color=(40, 120, 240))  # BGR の橙（H 10 前後）
         out = single_hud.read_bars(f)
-        self.assertAlmostEqual(out["own"]["imp"], 80.0, delta=2.5)
-        self.assertAlmostEqual(out["opp"]["imp"], 80.0, delta=2.5)
+        self.assertAlmostEqual(out["own"]["imp"], 90.0, delta=2.5)
+        self.assertFalse(out["own"]["red"])
+
+    def test_full_red_bar_is_red_not_impact(self):
+        """バー全体が赤い（スタッガー中の見た目）は、衝撃値としては数えず red にする"""
+        f = _blank_1080()
+        _draw_bars(f, "own", ap_pct=100, imp_pct=100, imp_color=COLOR_IMP_RED)
+        _draw_bars(f, "opp", ap_pct=100, imp_pct=100, imp_color=COLOR_IMP_RED_HIGH_H)
+        out = single_hud.read_bars(f)
+        for side in ("own", "opp"):
+            self.assertEqual(out[side]["imp"], 0.0)
+            self.assertTrue(out[side]["red"])
+            self.assertFalse(out[side]["red_bg"])
 
     def test_ta_bar_returns_none_for_impact(self):
         f = _blank_1080()
@@ -104,7 +115,7 @@ class ReadBarsTest(unittest.TestCase):
 
     def test_no_bars_returns_none(self):
         out = single_hud.read_bars(_blank_1080())
-        self.assertEqual(out, {"own": {"ap": None, "imp": None}, "opp": {"ap": None, "imp": None}})
+        self.assertEqual(out, {side: {"ap": None, "imp": None, "red": False, "red_bg": False} for side in ("own", "opp")})
 
     def test_empty_ap_with_frame_distinguished_from_no_bar(self):
         # バーの枠が見えていて中身が暗い（AP 0）は 0.0、枠が無い側は None

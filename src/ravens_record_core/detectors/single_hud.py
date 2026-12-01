@@ -36,11 +36,23 @@ AP_FRAME_RATIO_MIN = 0.6
 # 衝撃値の行: 見つけた AP の行からの上方向オフセットと、その前後の探索幅
 IMP_OFFSET_Y = 12
 IMP_SEARCH_DY = range(-2, 3)
-# 衝撃値の色（OpenCV の HSV: H は 0〜179。黄色〜橙〜赤）
+# 衝撃値の色（OpenCV の HSV: H は 0〜179）。ふだんは黄色（H 21〜25）、たまると橙（H 8〜15）。どちらも明るく鮮やか。
+# バーは半透明なので、空のバーの後ろの爆発・赤い光（H 0〜4・178〜179）が透けて見える。赤は数えない（2026-12-01 の誤検知）
+IMP_HUE_MIN = 5
 IMP_HUE_MAX = 35
-IMP_HUE_RED_MIN = 170
-IMP_SAT_MIN = 80
-IMP_VAL_MIN = 120
+IMP_SAT_MIN = 90
+IMP_VAL_MIN = 170
+IMP_GAP_MAX = 4          # 色の付いた列の切れ目（3 等分の区切りの暗い線）として、つなげてよい幅
+IMP_CENTER_TOL = 0.08    # 色の付いた帯が、バーの中央（± 幅のこの割合）を含んでいること（中央から広がるため）
+IMP_FRAME_DY = 4         # 衝撃値の行の、この px 上の枠の行（灰色）。ここまで同じ色なら、後ろの景色が透けているだけ
+IMP_FRAME_COLORED_MAX = 0.5
+# スタッガー中: 衝撃値のバー全体が赤くなり（満タンの橙から変わる）、3 秒ほどかけて薄れてから空になる（2026-11-30 の録画で確かめた）
+RED_HUE_LOW_MAX = 5       # 赤: H がこれ以下か、
+RED_HUE_HIGH_MIN = 165    # これ以上
+RED_SAT_MIN = 40
+RED_VAL_MIN = 100
+RED_FULL_RATIO = 0.85     # バーのこの割合以上が赤なら「バー全体が赤い」
+RED_IMP_MAX = 30.0        # 黄〜橙の帯がこれ以上あるときは、赤とみなさない
 
 # 残り時間のずれ探索（21:9 などで数 px ずれた画面向け）
 TIMER_SEARCH_DX = range(-8, 9, 2)
@@ -145,35 +157,90 @@ def _read_ap(f: np.ndarray, gray: np.ndarray, side: str) -> tuple[Optional[float
     return None, None
 
 
-def _read_imp(f: np.ndarray, side: str, ap_y: int) -> Optional[float]:
-    """片側の衝撃値（0〜100、小数 1 桁）。TA 展開中は None。
-    衝撃値は中央から広がり、色（黄〜赤）は枠の灰色と見分けられるので、AP と違って両端を除かずバーの幅全体で数える"""
+def _imp_mask(hsv: np.ndarray) -> np.ndarray:
+    h, sat, val = hsv[:, 0], hsv[:, 1], hsv[:, 2]
+    return (h >= IMP_HUE_MIN) & (h <= IMP_HUE_MAX) & (sat >= IMP_SAT_MIN) & (val >= IMP_VAL_MIN)
+
+
+def _center_run(mask: np.ndarray) -> tuple[int, int]:
+    """色の付いた列のうち、中央を含む続いた帯（IMP_GAP_MAX までの切れ目はつなげる）の (始まり, 終わり)。無ければ (0, 0)"""
+    n = len(mask)
+    c = n // 2
+    tol = max(1, int(round(n * IMP_CENTER_TOL)))
+    idx = np.flatnonzero(mask)
+    if idx.size == 0:
+        return 0, 0
+    runs = []
+    start = prev = int(idx[0])
+    for i in idx[1:]:
+        i = int(i)
+        if i - prev - 1 > IMP_GAP_MAX:
+            runs.append((start, prev + 1))
+            start = i
+        prev = i
+    runs.append((start, prev + 1))
+    for a, b in runs:
+        if a <= c + tol and b >= c - tol:
+            return a, b
+    return 0, 0
+
+
+def _red_ratio(hsv: np.ndarray) -> float:
+    h, sat, val = hsv[:, 0], hsv[:, 1], hsv[:, 2]
+    return float((((h <= RED_HUE_LOW_MAX) | (h >= RED_HUE_HIGH_MIN)) & (sat >= RED_SAT_MIN) & (val >= RED_VAL_MIN)).mean())
+
+
+def _read_red(f: np.ndarray, side: str, ap_y: int) -> tuple[bool, bool]:
+    """(衝撃値のバー全体が赤いか, そのとき枠の行まで赤いか)。スタッガー中はバー全体が赤くなるが、後ろの赤い景色が透けているだけの
+    こともある（そのときは枠の行まで赤い）。スタッガーかどうかは、直前に満タン近くだったか・赤が続くかと合わせて single_flow が決める"""
     x0, x1 = team_hud.TA_BAR_X[side]
-    ix0, ix1 = x0, x1
-    width = ix1 - ix0
+    h = f.shape[0]
+    best, best_y = 0.0, None
+    for dy in IMP_SEARCH_DY:
+        uy = ap_y - IMP_OFFSET_Y + dy
+        if 0 <= uy and uy + team_hud.TA_BAR_H <= h:
+            r = _red_ratio(_bar_hsv(f, x0, x1, uy))
+            if r > best:
+                best, best_y = r, uy
+    if best < RED_FULL_RATIO or best_y is None:
+        return False, False
+    fy = best_y - IMP_FRAME_DY
+    bg = fy >= 0 and _red_ratio(_bar_hsv(f, x0, x1, fy)) >= RED_FULL_RATIO * 0.6
+    return True, bool(bg)
+
+
+def _read_imp(f: np.ndarray, side: str, ap_y: int) -> Optional[float]:
+    """片側の衝撃値（0〜100、小数 1 桁）。TA 展開中・後ろの景色が透けて読めないときは None。
+    衝撃値はバーの中央から左右へ広がるので、中央を含む黄〜橙の帯の長さを、バーの幅全体で割る（スタッガー中の赤は数えない）"""
+    x0, x1 = team_hud.TA_BAR_X[side]
+    width = x1 - x0
     center_y = ap_y - IMP_OFFSET_Y
     h = f.shape[0]
     bar_h = team_hud.TA_BAR_H
 
-    max_count = 0
+    best = 0
+    best_y = None
     checked = False
     for dy in IMP_SEARCH_DY:
         uy = center_y + dy
         if uy < 0 or uy + bar_h > h:
             continue
         checked = True
-        hsv = _bar_hsv(f, ix0, ix1, uy)
+        hsv = _bar_hsv(f, x0, x1, uy)
         if _is_ta_bar(hsv):
             return None
-        uh, us, uv = hsv[:, 0], hsv[:, 1], hsv[:, 2]
-        colored = ((uh <= IMP_HUE_MAX) | (uh >= IMP_HUE_RED_MIN)) & (us >= IMP_SAT_MIN) & (uv >= IMP_VAL_MIN)
-        count = int(colored.sum())
-        if count > max_count:
-            max_count = count
+        a, b = _center_run(_imp_mask(hsv))
+        if b - a > best:
+            best, best_y, best_run = b - a, uy, (a, b)
 
     if not checked:
         return None
-    return round(max_count / width * 100.0, 1)
+    if best_y is not None and best_y - IMP_FRAME_DY >= 0:
+        # 枠の行まで同じ色なら、バーの中身ではなく後ろの景色（爆発の光など）
+        frame = _imp_mask(_bar_hsv(f, x0, x1, best_y - IMP_FRAME_DY))[best_run[0]:best_run[1]]
+        if frame.size and float(frame.mean()) > IMP_FRAME_COLORED_MAX:
+            return None
+    return round(best / width * 100.0, 1)
 
 
 def read_bars(f: np.ndarray) -> Optional[dict[str, dict[str, Optional[float]]]]:
@@ -186,7 +253,10 @@ def read_bars(f: np.ndarray) -> Optional[dict[str, dict[str, Optional[float]]]]:
     for side in ("own", "opp"):
         ap, ap_y = _read_ap(f, gray, side)
         imp = _read_imp(f, side, ap_y) if ap_y is not None else None
-        out[side] = {"ap": ap, "imp": imp}
+        red, red_bg = _read_red(f, side, ap_y) if ap_y is not None else (False, False)
+        if red and imp is not None and imp >= RED_IMP_MAX:
+            red, red_bg = False, False  # 満タン近くの濃い橙を、赤と取り違えない（スタッガー中は黄〜橙の帯が無い）
+        out[side] = {"ap": ap, "imp": imp, "red": red, "red_bg": red_bg}
     return out
 
 

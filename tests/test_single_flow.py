@@ -18,8 +18,12 @@ def _step(
     opp_ap: float | None = 100.0,
     own_imp: float | None = 0.0,
     opp_imp: float | None = 0.0,
+    own_red: bool = False,
+    opp_red: bool = False,
+    opp_red_bg: bool = False,
 ) -> dict:
-    bars = {"own": {"ap": own_ap, "imp": own_imp}, "opp": {"ap": opp_ap, "imp": opp_imp}}
+    bars = {"own": {"ap": own_ap, "imp": own_imp, "red": own_red},
+            "opp": {"ap": opp_ap, "imp": opp_imp, "red": opp_red, "red_bg": opp_red_bg}}
     return {"t": t, "timer": timer, "bars": bars}
 
 
@@ -112,25 +116,42 @@ class SingleFlowProcessingTest(unittest.TestCase):
         got = [row[1] for row in out["rounds"][0]["samples"]]
         self.assertEqual(got, [100, 100, 99, 98, 98, 50, 70, 70])
 
-    def test_detects_stagger_and_merges_within_three_seconds(self):
-        steps = [
-            _step(0.0, 180, opp_imp=20.0, own_imp=0.0),
-            _step(1.0, 179, opp_imp=85.0, own_imp=0.0),
-            _step(1.5, 178, opp_imp=5.0, own_imp=0.0),   # 0.5 秒で 85 → 5: 経過 2 秒でスタッガー
-            # 同じ側で 3 秒以内（t=3.5、差 2.0 秒）の連続は 1 つにまとめる
-            _step(2.5, 177, opp_imp=50.0, own_imp=0.0),
-            _step(3.0, 177, opp_imp=90.0, own_imp=0.0),
-            _step(3.5, 176, opp_imp=5.0, own_imp=0.0),
-            # 3 秒より後（t=5.5、差 4.0 秒）なら 2 回目として残る
-            _step(4.5, 175, opp_imp=50.0, own_imp=60.0),
-            _step(5.0, 175, opp_imp=88.0, own_imp=90.0),
-            _step(5.5, 174, opp_imp=3.0, own_imp=60.0),  # 相手: 経過 6 秒で 2 回目のスタッガー
-            # 自分は 90 → 2.0 秒後に 5（1.5 秒超）なのでスタッガーにしない
-            _step(6.0, 173, opp_imp=0.0, own_imp=40.0),
-            _step(7.0, 172, opp_imp=0.0, own_imp=5.0),
-        ]
-        out = _run(steps)
-        self.assertEqual(out["rounds"][0]["events"], [["stagger", 2, "opp"], ["stagger", 6, "opp"]])
+    def _stagger_steps(self, before_imp=90.0, red_count=5, red_bg=False, ap_after=60.0):
+        """相手の衝撃値が before_imp までたまり、t=3.0 からバー全体が赤い標本が red_count 個（0.25 秒おき）続く"""
+        steps = [_step(i * 0.25, 180 - int(i * 0.25), opp_imp=min(before_imp, 20.0 * i)) for i in range(12)]  # 0〜2.75 秒
+        for k in range(red_count):
+            t = 3.0 + k * 0.25
+            steps.append(_step(t, 180 - int(t), opp_ap=ap_after, opp_imp=0.0, opp_red=True, opp_red_bg=red_bg))
+        for k in range(12):
+            t = 3.0 + red_count * 0.25 + k * 0.25
+            steps.append(_step(t, 180 - int(t), opp_ap=ap_after, opp_imp=0.0))
+        return steps
+
+    def test_stagger_is_red_bar_after_near_full(self):
+        """満タン近く（80 以上）のあと、バー全体が赤い状態が 0.75 秒以上続いたらスタッガー。その間の衝撃値は 100"""
+        out = _run(self._stagger_steps())
+        r = out["rounds"][0]
+        self.assertEqual(r["events"], [["stagger", 3, "opp"]])
+        self.assertEqual(next(row[4] for row in r["samples"] if row[0] == 3), 100)
+
+    def test_quick_drop_without_red_is_not_stagger(self):
+        """満タン近くから一気に下がっただけ（すぐに戻る衝撃が抜けただけ）は、スタッガーにしない"""
+        out = _run(self._stagger_steps(red_count=0))
+        self.assertEqual(out["rounds"][0]["events"], [])
+
+    def test_red_without_near_full_is_not_stagger(self):
+        """直前に満たていないのに赤い（後ろの赤い景色が透けている）は、スタッガーにしない"""
+        out = _run(self._stagger_steps(before_imp=40.0))
+        self.assertEqual(out["rounds"][0]["events"], [])
+
+    def test_short_red_or_background_red_is_not_stagger(self):
+        """赤が一瞬（0.75 秒未満）だけ・枠まで赤い（景色が透けている）ものは、スタッガーにしない"""
+        self.assertEqual(_run(self._stagger_steps(red_count=2))["rounds"][0]["events"], [])
+        self.assertEqual(_run(self._stagger_steps(red_bg=True))["rounds"][0]["events"], [])
+
+    def test_red_when_destroyed_is_not_stagger(self):
+        """撃破されて（AP 0）赤くなったものは、スタッガーにしない"""
+        self.assertEqual(_run(self._stagger_steps(ap_after=0.0))["rounds"][0]["events"], [])
 
     def test_start_t_from_first_timer_ticks(self):
         """ラウンドの始めに残り時間が limit のまま止まっていても、0 秒目は減り始めた変わり目から逆算する"""

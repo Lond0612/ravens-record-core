@@ -45,10 +45,17 @@ OUTLIER_DIFF = 15.0
 OUTLIER_NEIGHBOR_MAX = 5.0
 
 # スタッガーの検出（まとめる前の標本で、側ごとに判定）
-STAGGER_HIGH = 85.0      # これ以上までたまったあと
-STAGGER_LOW = 10.0       # これ以下まで一気に落ちたらスタッガー
-STAGGER_DROP_SEC = 1.5   # 85 以上から 10 以下になるまでの時間の上限
-STAGGER_MERGE_SEC = 3.0  # 同じ側でこの秒数以内に続いたものは 1 つにまとめる
+# スタッガー: 衝撃値が満タン近く（橙）までたまったあと、バー全体が赤に変わった瞬間。赤いまま 3 秒ほどで空になる。
+# （満タン近くから一気に下がるだけなら、すぐに戻る分の衝撃が抜けただけ。後ろの赤い景色が透けて全体が赤く見えることもあるので、
+#   直前に満タン近くだったときだけスタッガーとみなす。2026-12-01、11/30 の録画で確かめた）
+STAGGER_HIGH = 80.0          # 直前にこれ以上たまっていて、
+STAGGER_AFTER_HIGH_SEC = 1.5  # その時刻からこの秒数以内にバー全体が赤くなったらスタッガー
+STAGGER_END_MISSES = 2        # 赤くない標本がこの数続いたら、スタッガーが終わった
+STAGGER_MIN_SEC = 0.75        # 赤がこの秒数以上続いたときだけスタッガー（景色が一瞬透けただけのものを除く）
+STAGGER_BG_MAX = 0.7          # 赤い標本のうち、枠の行まで赤い（景色が透けている）ものがこの割合を超えたら、スタッガーにしない
+STAGGER_DEAD_AP = 2.0         # 赤くなった直後（STAGGER_DEAD_SEC 以内）に、その側の AP がこれ以下なら、撃破されて赤くなっただけ
+STAGGER_DEAD_SEC = 0.5        # （スタッガーのあとに撃破されたものは、スタッガーとして残す）
+STAGGER_IMP = 100.0           # スタッガー中の衝撃値（グラフでは満タンのまま）
 
 # ラウンドの負け（最後の 3 標本で AP がこれ以下の側）
 LOSER_TAIL = 3
@@ -63,6 +70,10 @@ class _RawSample:
     opp_ap: Optional[float]
     own_imp: Optional[float]
     opp_imp: Optional[float]
+    own_red: bool = False   # 衝撃値のバー全体が赤い（スタッガー中の見た目）
+    opp_red: bool = False
+    own_red_bg: bool = False  # そのとき枠の行まで赤い（後ろの赤い景色が透けている）
+    opp_red_bg: bool = False
 
 
 def _median_or_none(vals: list[float]) -> Optional[float]:
@@ -104,30 +115,65 @@ def _smooth_impacts(raw: list[_RawSample]) -> list[_RawSample]:
         return out
     own = despike([s.own_imp for s in raw])
     opp = despike([s.opp_imp for s in raw])
-    return [_RawSample(s.t, s.rem, s.own_ap, s.opp_ap, own[i], opp[i]) for i, s in enumerate(raw)]
+    return [_RawSample(s.t, s.rem, s.own_ap, s.opp_ap, own[i], opp[i], s.own_red, s.opp_red, s.own_red_bg, s.opp_red_bg)
+            for i, s in enumerate(raw)]
 
 
-def _detect_staggers(raw: list[_RawSample], limit: int) -> list[list]:
-    """まとめる前の標本から、側ごとにスタッガー（85 以上 → 1.5 秒以内に 10 以下）を拾う"""
+def _stagger_span(raw: list[_RawSample], side: str, i0: int) -> tuple[int, bool]:
+    """i0 番目（赤くなった標本）から、赤が続く範囲の終わり（含まない）と、それがスタッガーとみなせるか"""
+    reds = bgs = 0
+    misses = 0
+    end = i0
+    dead = False
+    for j in range(i0, len(raw)):
+        s = raw[j]
+        red = s.own_red if side == "own" else s.opp_red
+        ap = s.own_ap if side == "own" else s.opp_ap
+        if ap is not None and ap <= STAGGER_DEAD_AP and s.t - raw[i0].t <= STAGGER_DEAD_SEC:
+            dead = True
+        if red:
+            misses = 0
+            reds += 1
+            bgs += 1 if (s.own_red_bg if side == "own" else s.opp_red_bg) else 0
+            end = j + 1
+        else:
+            misses += 1
+            if misses >= STAGGER_END_MISSES:
+                break
+    duration = raw[end - 1].t - raw[i0].t if end > i0 else 0.0
+    ok = not dead and reds > 0 and duration >= STAGGER_MIN_SEC and bgs / reds <= STAGGER_BG_MAX
+    return end, ok
+
+
+def _apply_staggers(raw: list[_RawSample], limit: int) -> tuple[list[_RawSample], list[list]]:
+    """まとめる前の標本から、側ごとにスタッガーを拾う: STAGGER_HIGH 以上だったあと STAGGER_AFTER_HIGH_SEC 以内に
+    バー全体が赤くなり、その赤が STAGGER_MIN_SEC 以上続き、景色が透けているだけでなく、撃破されてもいないとき。
+    スタッガー中の衝撃値は STAGGER_IMP にした標本の列と、出来事の列を返す"""
+    imps = {"own": [s.own_imp for s in raw], "opp": [s.opp_imp for s in raw]}
     events: list[tuple[int, str]] = []
     for side in ("own", "opp"):
+        vals = imps[side]
         last_high_t: Optional[float] = None
-        last_event_t: Optional[float] = None
-        for s in raw:
-            imp = s.own_imp if side == "own" else s.opp_imp
-            if imp is None:
-                continue
-            if imp >= STAGGER_HIGH:
-                last_high_t = s.t
-            elif imp <= STAGGER_LOW and last_high_t is not None:
-                if s.t - last_high_t <= STAGGER_DROP_SEC:
-                    if last_event_t is None or s.t - last_event_t > STAGGER_MERGE_SEC:
-                        events.append((limit - s.rem, side))
-                        last_event_t = s.t
+        i = 0
+        while i < len(raw):
+            s = raw[i]
+            red = s.own_red if side == "own" else s.opp_red
+            if red and last_high_t is not None and s.t - last_high_t <= STAGGER_AFTER_HIGH_SEC:
+                end, ok = _stagger_span(raw, side, i)
                 last_high_t = None
-    # 経過秒の昇順（同じ秒は own → opp の順）にそろえる
-    events = sorted(set(events), key=lambda e: (e[0], 0 if e[1] == "own" else 1))
-    return [["stagger", sec, side] for sec, side in events]
+                if ok:
+                    events.append((limit - s.rem, side))
+                    for j in range(i, end):
+                        vals[j] = STAGGER_IMP
+                    i = end
+                    continue
+            if vals[i] is not None and vals[i] >= STAGGER_HIGH and not red:
+                last_high_t = s.t
+            i += 1
+    out = [_RawSample(s.t, s.rem, s.own_ap, s.opp_ap, imps["own"][i], imps["opp"][i], s.own_red, s.opp_red, s.own_red_bg, s.opp_red_bg)
+           for i, s in enumerate(raw)]
+    events.sort(key=lambda e: (e[0], 0 if e[1] == "own" else 1))
+    return out, [["stagger", sec, side] for sec, side in events]
 
 
 def _decide_loser(samples: list[list[Optional[int]]]) -> Optional[str]:
@@ -168,6 +214,7 @@ def _build_round(raw: list[_RawSample], n: int) -> Optional[dict]:
     if not raw:
         return None
     raw = _smooth_impacts(raw)
+    raw, events = _apply_staggers(raw, max(s.rem for s in raw))
     limit = max(s.rem for s in raw)
     start_t = _start_from_ticks(raw, limit)
 
@@ -196,7 +243,7 @@ def _build_round(raw: list[_RawSample], n: int) -> Optional[dict]:
         "limit": limit,
         "start_t": round(start_t, 3),
         "samples": samples,
-        "events": _detect_staggers(raw, limit),
+        "events": events,
         "loser": _decide_loser(samples),
     }
 
@@ -263,6 +310,10 @@ class SingleFlow:
             opp_ap=opp_ap,
             own_imp=own_bar.get("imp"),
             opp_imp=opp_bar.get("imp"),
+            own_red=bool(own_bar.get("red")),
+            opp_red=bool(opp_bar.get("red")),
+            own_red_bg=bool(own_bar.get("red_bg")),
+            opp_red_bg=bool(opp_bar.get("red_bg")),
         ))
         self._last_rem = int(rem)
         self._last_t = float(t)
