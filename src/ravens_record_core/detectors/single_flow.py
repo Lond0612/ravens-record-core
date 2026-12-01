@@ -332,12 +332,16 @@ def _build_round(raw: list[_RawSample], n: int) -> Optional[dict]:
 
 EARLY_SAMPLES = 2  # ラウンドの始めの、この数までの標本は、あとの値と食い違えば読み違いとして捨てる
 CONTINUE_TOL_SEC = 3.0  # 区切りの前後で、残り時間の減り方と時刻の進み方の差がこの秒数以内なら、同じラウンドの続き
+CONTINUE_REM_TOL = TIMER_DROP_MAX  # 後ろの区切りの最大の残り時間が、前の区切りの最後の値よりこの数まで大きくても続きとみなす
+                                   # （同じ秒の続き〈113 → 113〉や、前の最後の値の小さめの読み違い〈113 を 111〉。
+                                   #  v2.4.4 で 0.2 秒ごとに読むようになり、同じ秒の続きで分かれたままになっていた）
 
 
 def _join_continued(segments: list[list[_RawSample]]) -> list[list[_RawSample]]:
     """読み違い（ラウンドの始まりのような大きな値）で分かれてしまった区切りを、前のラウンドにつなぎ直す。
-    後ろの区切りの最大の残り時間（何度も読めた値）が、前の区切りの最後の残り時間より小さく、
-    その間の時刻の進み方と残り時間の減り方が CONTINUE_TOL_SEC 以内で合えば、同じラウンドの続き（大きすぎる値は捨てる）"""
+    後ろの区切りの最大の残り時間（何度も読めた値）が、前の区切りの最後の残り時間 + CONTINUE_REM_TOL 以下で、
+    その間の時刻の進み方と残り時間の減り方が CONTINUE_TOL_SEC 以内で合えば、同じラウンドの続き（大きすぎる値は捨てる）。
+    本物の新しいラウンドは、残り時間が始まりの値まで戻るのに時刻は進んでいるので、時刻の条件で分かれたままになる"""
     out: list[list[_RawSample]] = []
     for seg in segments:
         if out and seg and out[-1]:
@@ -345,7 +349,7 @@ def _join_continued(segments: list[list[_RawSample]]) -> list[list[_RawSample]]:
             limit = _round_limit(seg)
             body = [s for s in seg if s.rem <= limit]
             last = prev[-1]
-            if (body and limit < last.rem
+            if (body and limit <= last.rem + CONTINUE_REM_TOL
                     and abs((body[0].t - last.t) - (last.rem - body[0].rem)) <= CONTINUE_TOL_SEC):
                 out[-1] = prev + body
                 continue

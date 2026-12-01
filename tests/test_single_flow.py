@@ -197,6 +197,25 @@ class SingleFlowProcessingTest(unittest.TestCase):
         self.assertEqual(rounds[0]["limit"], 120)
         self.assertEqual(rounds[0]["samples"][-1][0], 62)
 
+    def test_misread_restart_then_same_second_is_joined_back(self):
+        """読み違いの直後に、同じ秒（残り 113 のまま）の続きを読んでも、別のラウンドにしない
+        （v2.4.4 で 0.2 秒ごとに読むようになり、この形で 2 フェーズ目の後半が 3 フェーズ目になった）"""
+        steps = [_step(i * 0.2, 120 - int(i * 0.2)) for i in range(36)]  # 0〜7.0 秒（残り 120 → 113）
+        steps.append(_step(7.2, 118))  # 読み違い（始まりに近い値）
+        steps += [_step(7.4 + i * 0.2, 120 - int(7.4 + i * 0.2)) for i in range(100)]  # 同じ秒（113 が 3 回）の続きから
+        rounds = _run(steps)["rounds"]
+        self.assertEqual(len(rounds), 1)
+        self.assertEqual(rounds[0]["limit"], 120)
+
+    def test_misread_restart_after_low_misread_is_joined_back(self):
+        """区切りの直前の値が少し小さく読み違えていても（残り 113 を 111）、続きならつなぐ"""
+        steps = [_step(i * 0.2, 120 - int(i * 0.2)) for i in range(37)]  # 残り 120 → 113
+        steps.append(_step(7.4, 111))  # 少し小さい読み違い
+        steps.append(_step(7.6, 118))  # 始まりに近い読み違い
+        steps += [_step(7.8 + i * 0.2, 120 - int(7.8 + i * 0.2)) for i in range(100)]
+        rounds = _run(steps)["rounds"]
+        self.assertEqual(len(rounds), 1)
+
     def test_first_sample_timer_misread_does_not_shift_round(self):
         """ラウンドの始めの 1 回だけの読み違い（大きすぎる残り時間）で、ラウンド全体がずれない"""
         steps = [_step(0.0, 189)] + [_step(0.25 + i * 0.25, 120 - int(i * 0.25)) for i in range(40)]
