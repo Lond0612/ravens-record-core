@@ -69,15 +69,26 @@ class SingleFlowRoundsTest(unittest.TestCase):
         steps = [
             # ラウンド 1: 6 秒分
             *[_step(float(i), 180 - i) for i in range(6)],
-            # 8 秒間（t=6..13）タイマーが読めない → t=14 で新ラウンド
+            # 8 秒間（t=6..13）タイマーが読めない → t=14 で新ラウンド（残り時間が 180 から始まり直す）
             *[_step(float(t), None) for t in range(6, 14)],
-            *[_step(14.0 + i, 166 - i) for i in range(6)],
+            *[_step(14.0 + i, 180 - i) for i in range(6)],
         ]
         out = _run(steps)
         self.assertEqual(len(out["rounds"]), 2)
         self.assertEqual(out["rounds"][0]["limit"], 180)
-        self.assertEqual(out["rounds"][1]["limit"], 166)
+        self.assertEqual(out["rounds"][1]["limit"], 180)
         self.assertEqual(out["rounds"][1]["start_t"], 14.0)
+
+    def test_eight_second_gap_with_timer_still_counting_is_same_round(self):
+        """読めない間も残り時間がそのまま減り続けていたら（表示が隠れていただけ）、同じラウンドの続き"""
+        steps = [
+            *[_step(float(i), 180 - i) for i in range(6)],
+            *[_step(float(t), None) for t in range(6, 14)],
+            *[_step(14.0 + i, 166 - i) for i in range(6)],
+        ]
+        out = _run(steps)
+        self.assertEqual(len(out["rounds"]), 1)
+        self.assertEqual(out["rounds"][0]["samples"][-1][0], 19)
 
     def test_seven_second_gap_stays_in_same_round(self):
         steps = [
@@ -151,6 +162,39 @@ class SingleFlowProcessingTest(unittest.TestCase):
         steps = [_step(st["t"], st["timer"], opp_imp=0.0, opp_red=True) if st["t"] in reds else st
                  for st in self._stagger_steps(red_count=0)]
         self.assertEqual(_run(steps)["rounds"][0]["events"], [])
+
+    def test_red_when_destroyed_within_a_second_is_not_stagger(self):
+        """AP のバーが減りきるまで少しかかる: 赤くなってから 1 秒以内に AP 0 なら、撃破の赤（スタッガーにしない）"""
+        steps = self._stagger_steps(ap_after=30.0)
+        steps = [_step(st["t"], st["timer"], opp_ap=0.0, opp_imp=0.0, opp_red=st["bars"]["opp"]["red"])
+                 if st["t"] >= 3.75 else st for st in steps]  # 赤くなって 0.75 秒後に AP 0
+        self.assertEqual(_run(steps)["rounds"][0]["events"], [])
+
+    def test_stagger_right_after_background_red_is_found(self):
+        """景色の赤が透けた標本（枠まで赤い）に続いてスタッガーが始まっても、スタッガーとして拾う"""
+        def steps_with(red_count):
+            # はじめの 12 標本（3.0〜5.75 秒）は枠まで赤い（景色）、そのあとはきれいな赤
+            return [_step(st["t"], st["timer"], opp_ap=60.0, opp_imp=0.0, opp_red=True, opp_red_bg=True)
+                    if 3.0 <= st["t"] < 6.0 else st for st in self._stagger_steps(red_count=red_count)]
+        self.assertEqual(_run(steps_with(15))["rounds"][0]["events"], [])  # きれいな赤が 3 つでは足りない
+        self.assertEqual(_run(steps_with(17))["rounds"][0]["events"], [["stagger", 6.0, "opp"]])  # 5 つなら拾う
+
+    def test_misread_restart_mid_round_is_joined_back(self):
+        """ラウンドの途中で 1 回だけ大きな値（始まりのような値）を読んでも、そこで別のラウンドにしない"""
+        steps = [_step(i * 0.25, 120 - int(i * 0.25)) for i in range(200)]  # 0〜49.75 秒（残り 120 → 71）
+        steps.append(_step(50.0, 118))  # 読み違い
+        steps += [_step(53.25 + i * 0.25, 67 - int(i * 0.25)) for i in range(40)]  # 3.25 秒後から、残り 67 → 58
+        rounds = _run(steps)["rounds"]
+        self.assertEqual(len(rounds), 1)
+        self.assertEqual(rounds[0]["limit"], 120)
+        self.assertEqual(rounds[0]["samples"][-1][0], 62)
+
+    def test_first_sample_timer_misread_does_not_shift_round(self):
+        """ラウンドの始めの 1 回だけの読み違い（大きすぎる残り時間）で、ラウンド全体がずれない"""
+        steps = [_step(0.0, 189)] + [_step(0.25 + i * 0.25, 120 - int(i * 0.25)) for i in range(40)]
+        r = _run(steps)["rounds"][0]
+        self.assertEqual(r["limit"], 120)
+        self.assertEqual(r["samples"][0][0], 0)
 
     def test_short_red_or_background_red_is_not_stagger(self):
         """赤が一瞬（0.75 秒未満）だけ・枠まで赤い（景色が透けている）ものは、スタッガーにしない"""
@@ -278,5 +322,29 @@ class FlowInScoreLogTest(unittest.TestCase):
         with mock.patch.object(score_detector, "log"), mock.patch.object(score_detector.time, "time", return_value=1764550000.0):
             for i in range(20):
                 rec.observe(i * 0.25, np.zeros((2, 2, 3), np.uint8))
-        self.assertEqual(len(calls), score_detector.SingleFlowRecorder.MAX_ERRORS)  # 0.5 秒おき・5 回失敗で止まる
-        self.assertEqual(calls[0], 1764550000.0)  # 流れには time.time() の時刻を渡す
+        self.assertEqual(len(calls), score_detector.SingleFlowRecorder.MAX_ERRORS)  # 0.25 秒おき・5 回続けて失敗で止まる
+        self.assertEqual(calls[0], 0.25)  # 流れには monotonic の時刻を渡す（時計合わせで飛ばないように）
+
+    def test_recorder_error_count_resets_on_success(self):
+        """失敗のあいだに成功があれば、数え直す（ときどきの失敗では止めない）"""
+        from ravens_record_core.detectors import score_detector
+        rec = score_detector.SingleFlowRecorder()
+        calls = []
+
+        def observe(t, f):
+            calls.append(t)
+            if len(calls) % 2 == 0:
+                raise ValueError("x")
+        rec._flow = mock.Mock(observe=mock.Mock(side_effect=observe))
+        with mock.patch.object(score_detector, "log"):
+            for i in range(1, 41):
+                rec.observe(i * 0.25, np.zeros((2, 2, 3), np.uint8))
+        self.assertEqual(len(calls), 40)
+
+    def test_recorder_start_t_is_wall_clock(self):
+        """ラウンドの start_t は、最後に time.time() の時刻に直す"""
+        from ravens_record_core.detectors import score_detector
+        rec = score_detector.SingleFlowRecorder()
+        rec._wall_offset = 1000.0
+        rec._flow = mock.Mock(finish=mock.Mock(return_value={"v": 1, "rounds": [{"start_t": 5.5}]}))
+        self.assertEqual(rec.finish()["rounds"][0]["start_t"], 1005.5)

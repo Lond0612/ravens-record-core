@@ -58,8 +58,14 @@ RED_IMP_MAX = 30.0        # 黄〜橙の帯がこれ以上あるときは、赤�
 TIMER_SEARCH_DX = range(-8, 9, 2)
 TIMER_SEARCH_DY = range(-4, 5, 2)
 
+# ずれを探しても読めなかったあと、この回数の呼び出しは周囲を探さない（残り時間の無い画面で、毎回 40 か所以上を探さないため。
+# 回数で数えるのは、録画を速く読む道具でも、試合中と同じ間引きになるように）
+TIMER_SEARCH_SKIP = 4
+
 # 最後に残り時間の読み取りに成功したずれ (dx, dy)
 _timer_shift: tuple[int, int] = (0, 0)
+# 周囲を探さずに済ませる、残りの呼び出しの回数
+_timer_search_skip = 0
 
 
 def _bar_hsv(f: np.ndarray, x0: int, x1: int, y: int) -> np.ndarray:
@@ -213,7 +219,7 @@ def _red_ratio(hsv: np.ndarray) -> float:
 
 def _read_red(f: np.ndarray, side: str, ap_y: int) -> tuple[bool, bool]:
     """(衝撃値のバー全体が赤いか, そのとき枠の行まで赤いか)。スタッガー中はバー全体が赤くなるが、後ろの赤い景色が透けているだけの
-    こともある（そのときは枠の行まで赤い）。スタッガーかどうかは、直前に満タン近くだったか・赤が続くかと合わせて single_flow が決める"""
+    こともある（そのときは枠の行まで赤い）。スタッガーかどうかは、赤が続くか・撃破されていないかと合わせて single_flow が決める"""
     x0, x1 = team_hud.TA_BAR_X[side]
     h = f.shape[0]
     best, best_y = 0.0, None
@@ -315,7 +321,7 @@ def _read_timer_at(f: np.ndarray, dx: int, dy: int, max_sec: int) -> tuple[Optio
 def read_timer(f: np.ndarray, max_sec: int = 300) -> Optional[int]:
     """残り時間（秒）。読めなければ None。
     まず前回うまくいったずれ（初期は team_hud.read_timer）を試し、読めなければ周囲のずれを探して記憶する"""
-    global _timer_shift
+    global _timer_shift, _timer_search_skip
     if f is None:
         return None
 
@@ -332,6 +338,9 @@ def read_timer(f: np.ndarray, max_sec: int = 300) -> Optional[int]:
 
     if not team_hud._DIGITS.get("timer"):
         return None
+    if _timer_search_skip > 0:
+        _timer_search_skip -= 1
+        return None
 
     best_val: Optional[int] = None
     best_score = -1.0
@@ -347,4 +356,5 @@ def read_timer(f: np.ndarray, max_sec: int = 300) -> Optional[int]:
     if best_val is not None and best_shift is not None:
         _timer_shift = best_shift
         return best_val
+    _timer_search_skip = TIMER_SEARCH_SKIP
     return None

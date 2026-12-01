@@ -12,7 +12,7 @@ finish() の返り値:
         "limit": 180,         # そのラウンドの最大の残り時間（秒）
         "start_t": 1234.5,    # 経過 0 秒にあたる t（残り時間が 1 減った変わり目から逆算。無ければ limit だった最初の標本の t）
         "samples": [[経過秒, 自分の AP, 相手の AP, 自分の衝撃値, 相手の衝撃値], ...],
-        "events": [["stagger", 経過秒, "own" | "opp"], ...],
+        "events": [[種類, 経過秒, "own" | "opp"], ...],  # 種類: "stagger" / "pa"（パルスアーマー）/ "ta"（ターミナルアーマー）。経過秒は 0.1 秒まで
         "loser": "own" | "opp" | None,
       }
     ]
@@ -53,7 +53,8 @@ STAGGER_MIN_SEC = 0.75        # 赤がこの秒数以上続いたときだけス
 STAGGER_MIN_REDS = 4          # 赤い標本がこの数以上あるときだけ（景色の赤い光は途切れ途切れで、0.25 秒おきに 3 つ以下だった）
 STAGGER_BG_MAX = 0.7          # 赤い標本のうち、枠の行まで赤い（景色が透けている）ものがこの割合を超えたら、スタッガーにしない
 STAGGER_DEAD_AP = 2.0         # 赤くなった直後（STAGGER_DEAD_SEC 以内）に、その側の AP がこれ以下なら、撃破されて赤くなっただけ
-STAGGER_DEAD_SEC = 0.5        # （スタッガーのあとに撃破されたものは、スタッガーとして残す）
+STAGGER_DEAD_SEC = 1.0        # （AP のバーが減りきるまで少しかかるため 1 秒。録画 11 本で、スタッガーのあとに撃破されたものは
+                              #   赤くなってから 1.75 秒以上あとだった。それはスタッガーとして残す）
 STAGGER_IMP = 100.0           # スタッガー中の衝撃値（グラフでは満タンのまま）
 
 # TA・PA（パルスアーマー）: 衝撃値のバーが水色になる（満タンから中央へ縮んで消える）。AP が空なら TA、残っていれば PA（任意で使う）。
@@ -132,8 +133,8 @@ def _smooth_impacts(raw: list[_RawSample]) -> list[_RawSample]:
             for i, s in enumerate(raw)]
 
 
-def _stagger_span(raw: list[_RawSample], side: str, i0: int) -> tuple[int, bool]:
-    """i0 番目（赤くなった標本）から、赤が続く範囲の終わり（含まない）と、それがスタッガーとみなせるか"""
+def _stagger_span(raw: list[_RawSample], side: str, i0: int) -> tuple[int, bool, bool]:
+    """i0 番目（赤くなった標本）から、赤が続く範囲の終わり（含まない）と、それがスタッガーとみなせるか、撃破されて赤くなったか"""
     reds = bgs = 0
     misses = 0
     end = i0
@@ -155,7 +156,7 @@ def _stagger_span(raw: list[_RawSample], side: str, i0: int) -> tuple[int, bool]
                 break
     duration = raw[end - 1].t - raw[i0].t if end > i0 else 0.0
     ok = not dead and reds >= STAGGER_MIN_REDS and duration >= STAGGER_MIN_SEC and bgs / reds <= STAGGER_BG_MAX
-    return end, ok
+    return end, ok, dead
 
 
 def _elapsed(t: float, start_t: float) -> float:
@@ -178,12 +179,19 @@ def _apply_staggers(raw: list[_RawSample], start_t: float) -> tuple[list[_RawSam
             if not (s.own_red if side == "own" else s.opp_red):
                 i += 1
                 continue
-            end, ok = _stagger_span(raw, side, i)
+            end, ok, dead = _stagger_span(raw, side, i)
             if ok:
                 events.append((_elapsed(s.t, start_t), side))
                 for j in range(i, end):
                     vals[j] = STAGGER_IMP
-            i = max(end, i + 1)
+                i = max(end, i + 1)
+            elif dead:
+                i = max(end, i + 1)  # 撃破されて赤くなった範囲は、途中から数え直さない（撃破の赤をスタッガーにしないため）
+            else:
+                # 景色の赤が透けた標本に続いて本物のスタッガーが始まることがあるので、次の、枠の行まで赤くない赤から数え直す
+                i = next((j for j in range(i + 1, end)
+                          if (raw[j].own_red if side == "own" else raw[j].opp_red)
+                          and not (raw[j].own_red_bg if side == "own" else raw[j].opp_red_bg)), max(end, i + 1))
     out = [_RawSample(s.t, s.rem, s.own_ap, s.opp_ap, imps["own"][i], imps["opp"][i], s.own_red, s.opp_red, s.own_red_bg, s.opp_red_bg,
                       s.own_blue, s.opp_blue)
            for i, s in enumerate(raw)]
@@ -258,12 +266,26 @@ def _start_from_ticks(raw: list[_RawSample], limit: int) -> float:
     return next(s.t for s in raw if s.rem == limit)
 
 
+LIMIT_MIN_COUNT = 2  # ラウンドの最大の残り時間には、この数以上の標本で読めた値だけを使う（1 回だけの読み違いで、ラウンド全体がずれないように）
+
+
+def _round_limit(raw: list[_RawSample]) -> int:
+    """ラウンドの最大の残り時間。LIMIT_MIN_COUNT 回以上読めた値の最大（1 秒に数回読むので、正しい値は何度も出る）。
+    そういう値が無ければ、ただの最大"""
+    counts: dict[int, int] = {}
+    for s in raw:
+        counts[s.rem] = counts.get(s.rem, 0) + 1
+    repeated = [r for r, c in counts.items() if c >= LIMIT_MIN_COUNT]
+    return max(repeated) if repeated else max(counts)
+
+
 def _build_round(raw: list[_RawSample], n: int) -> Optional[dict]:
     """1 ラウンド分の生標本をまとめる。経過秒ごとの標本が MIN_ROUND_SAMPLES 未満なら None"""
     if not raw:
         return None
     raw = _smooth_impacts(raw)
-    limit = max(s.rem for s in raw)
+    limit = _round_limit(raw)
+    raw = [s for s in raw if s.rem <= limit]  # 最大より大きい、1 回だけの読み違いは捨てる
     start_t = _start_from_ticks(raw, limit)
     raw, events = _apply_staggers(raw, start_t)
     events = sorted(events + [[kind, sec, side] for sec, kind, side in _armor_events(raw, start_t)],
@@ -297,6 +319,29 @@ def _build_round(raw: list[_RawSample], n: int) -> Optional[dict]:
         "events": events,
         "loser": _decide_loser(samples),
     }
+
+
+EARLY_SAMPLES = 2  # ラウンドの始めの、この数までの標本は、あとの値と食い違えば読み違いとして捨てる
+CONTINUE_TOL_SEC = 3.0  # 区切りの前後で、残り時間の減り方と時刻の進み方の差がこの秒数以内なら、同じラウンドの続き
+
+
+def _join_continued(segments: list[list[_RawSample]]) -> list[list[_RawSample]]:
+    """読み違い（ラウンドの始まりのような大きな値）で分かれてしまった区切りを、前のラウンドにつなぎ直す。
+    後ろの区切りの最大の残り時間（何度も読めた値）が、前の区切りの最後の残り時間より小さく、
+    その間の時刻の進み方と残り時間の減り方が CONTINUE_TOL_SEC 以内で合えば、同じラウンドの続き（大きすぎる値は捨てる）"""
+    out: list[list[_RawSample]] = []
+    for seg in segments:
+        if out and seg and out[-1]:
+            prev = out[-1]
+            limit = _round_limit(seg)
+            body = [s for s in seg if s.rem <= limit]
+            last = prev[-1]
+            if (body and limit < last.rem
+                    and abs((body[0].t - last.t) - (last.rem - body[0].rem)) <= CONTINUE_TOL_SEC):
+                out[-1] = prev + body
+                continue
+        out.append(seg)
+    return out
 
 
 class SingleFlow:
@@ -352,7 +397,12 @@ class SingleFlow:
                 return  # 読み違いの値（前の値より大きく増えたが、ラウンドの始まりの値ではない）
             elif (self._last_rem - rem > TIMER_DROP_MAX and self._last_t is not None
                     and t - self._last_t <= TIMER_DROP_WINDOW):
-                return  # 読み違いの値（短い間に大きく減った）
+                if len(self._current) > EARLY_SAMPLES:
+                    return  # 読み違いの値（短い間に大きく減った）
+                # ラウンドの始めの数標本しかないときは、そちらが読み違い（大きすぎる値）だったとみなして捨て、今の値から始め直す
+                # （そうしないと、読み違いの大きな値がラウンドの最大になり、正しい値を捨て続け、次のラウンドの始まりも見逃す）
+                self._current = []
+                self._round_max = None
 
         self._current.append(_RawSample(
             t=float(t),
@@ -374,7 +424,7 @@ class SingleFlow:
 
     def finish(self) -> dict:
         """集めた標本から、ラウンドごとの試合の流れを dict にして返す"""
-        all_raw = [*self._rounds, *([self._current] if self._current else [])]
+        all_raw = _join_continued([*self._rounds, *([self._current] if self._current else [])])
         rounds: list[dict] = []
         for raw in all_raw:
             built = _build_round(raw, len(rounds) + 1)

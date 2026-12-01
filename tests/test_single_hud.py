@@ -146,9 +146,26 @@ class ReadBarsTest(unittest.TestCase):
 class ReadTimerTest(unittest.TestCase):
     def setUp(self):
         single_hud._timer_shift = (0, 0)
+        single_hud._timer_search_skip = 0
 
     def tearDown(self):
         single_hud._timer_shift = (0, 0)
+        single_hud._timer_search_skip = 0
+
+    def test_skips_shift_search_for_a_while_after_failure(self):
+        """周囲を探しても読めなかったあとは、TIMER_SEARCH_SKIP 回の呼び出しで周囲を探さない（残り時間の無い画面で重くしない）"""
+        _, templates = self._synthetic_templates()
+        f = _blank_1080()
+        with mock.patch.object(team_hud, "_DIGITS", {"timer": templates}), \
+                mock.patch.object(single_hud, "_read_timer_at", wraps=single_hud._read_timer_at) as at:
+            self.assertIsNone(single_hud.read_timer(f))
+            searched = at.call_count
+            self.assertGreater(searched, 10)
+            for _ in range(single_hud.TIMER_SEARCH_SKIP):
+                self.assertIsNone(single_hud.read_timer(f))
+            self.assertEqual(at.call_count, searched)  # この間は探さない
+            self.assertIsNone(single_hud.read_timer(f))
+            self.assertEqual(at.call_count, searched * 2)  # また探す
 
     @staticmethod
     def _synthetic_templates() -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:

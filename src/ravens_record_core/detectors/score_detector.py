@@ -455,7 +455,7 @@ FLOW_INTERVAL_SEC = 0.25  # 試合の流れを読む間隔（スタッガーの�
 
 class SingleFlowRecorder:
     """試合の流れ（single_flow.SingleFlow）を、スコアの判定の邪魔にならないように読む（ラウンドの start_t は time.time() の時刻）。
-    FLOW_INTERVAL_SEC ごとに 1 回だけ読み、失敗しても（読み取りの例外など）スコアの判定は続ける。続けて失敗したら止める"""
+    FLOW_INTERVAL_SEC ごとに 1 回だけ読み、失敗しても（読み取りの例外など）スコアの判定は続ける。MAX_ERRORS 回続けて失敗したら止める"""
     MAX_ERRORS = 5
 
     def __init__(self):
@@ -463,21 +463,27 @@ class SingleFlowRecorder:
         self._flow = SingleFlow()
         self._last = 0.0
         self._errors = 0
+        # 流れは monotonic の時刻で数え（時計合わせで time.time() が飛んでも、区切り・続いた秒数を間違えない）、
+        # 最後に start_t だけ time.time() の時刻に直す（録画の何秒目かに直せるように）
+        self._wall_offset = time.time() - time.monotonic()
 
     def observe(self, now: float, frame) -> None:
         if self._errors >= self.MAX_ERRORS or frame is None or now - self._last < FLOW_INTERVAL_SEC:
             return
         self._last = now
         try:
-            # 流れの時刻は time.time()（ラウンドの 0 秒目 start_t を、録画の何秒目かに直せるように。間引きは now = monotonic で数える）
-            self._flow.observe(time.time(), frame)
+            self._flow.observe(now, frame)  # now は time.monotonic()
+            self._errors = 0
         except Exception as e:
             self._errors += 1
             log(f"[試合の流れ] 読み取りに失敗しました（{self._errors} 回目）: {e!r}")
 
     def finish(self) -> Optional[dict]:
         try:
-            return self._flow.finish()
+            result = self._flow.finish()
+            for r in result.get("rounds", []):
+                r["start_t"] = round(r["start_t"] + self._wall_offset, 3)
+            return result
         except Exception as e:
             log(f"[試合の流れ] まとめられませんでした: {e!r}")
             return None
