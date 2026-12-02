@@ -35,6 +35,7 @@ def run(steps, emblem_scores=None, own_side="ALPHA", finals=(None, None, None), 
         mock.patch.object(hud, "is_rebooting", side_effect=lambda f: cur.get("reboot", False)),
         mock.patch.object(hud, "read_targets", side_effect=lambda f: cur.get("targets")),
         mock.patch.object(hud, "read_ta", side_effect=lambda f: cur.get("ta")),
+        mock.patch.object(team_timeline.en_gauge, "read_en", side_effect=lambda f: cur.get("en")),
         mock.patch.object(hud, "emblem_scores", return_value=emblem_scores or [0.0, 0.0, 0.0]),
         mock.patch.object(team_timeline.match_end, "read_own_side", return_value=own_side),
     ]
@@ -42,8 +43,8 @@ def run(steps, emblem_scores=None, own_side="ALPHA", finals=(None, None, None), 
         p.start()
     try:
         tl = TeamTimeline(emblem=np.zeros((10, 10, 3), np.uint8) if emblem_scores else None, match_sec=match_sec)
-        for i in range(len(steps)):
-            tl.observe(1000.0 + i, np.zeros((4, 4, 3), np.uint8))
+        for i, st in enumerate(steps):
+            tl.observe(st.get("wall", 1000.0 + i), np.zeros((4, 4, 3), np.uint8))
         return tl.finish(own_side, *finals)
     finally:
         for p in patches:
@@ -136,6 +137,47 @@ class TargetSeriesTest(unittest.TestCase):
     def test_no_targets_key_when_never_read(self):
         out = run([step(180 - i) for i in range(3)])
         self.assertNotIn("targets", out["summary"])
+
+
+class EnSeriesTest(unittest.TestCase):
+    def test_en_per_second_uses_median_and_none_for_unread(self):
+        steps = [
+            {**step(180), "wall": 1000.0},                                                      # 0 秒目: 読めない
+            {**step(179), "wall": 1001.0, "en": {"en": 80.0, "low": False}},                    # 1 秒目: 3 回 → 中央値 70.6 → 71
+            {**step(179), "wall": 1001.3, "en": {"en": 60.0, "low": False}},
+            {**step(179), "wall": 1001.6, "en": {"en": 70.6, "low": False}},
+            {**step(178), "wall": 1002.6, "en": {"en": 20.0, "low": True}},                     # 2 秒目: 20
+            {**step(177), "wall": 1003.6},                                                      # 3 秒目: 読めない
+        ]
+        out = run(steps)
+        en = out["summary"]["en"]
+        self.assertEqual(len(en), 180)
+        self.assertEqual(en[:4], [None, 71, 20, None])
+        self.assertTrue(all(v is None for v in en[4:]))
+
+    def test_en_length_matches_custom_match_sec(self):
+        steps = [{**step(300), "en": {"en": 100.0, "low": False}}, step(299)]
+        out = run(steps, match_sec=300)
+        en = out["summary"]["en"]
+        self.assertEqual(len(en), 300)
+        self.assertEqual(en[0], 100)
+        self.assertIsNone(en[1])
+
+    def test_no_en_key_when_never_read(self):
+        out = run([step(180 - i) for i in range(3)])
+        self.assertNotIn("en", out["summary"])
+
+    def test_spectated_timeline_excludes_en(self):
+        from ravens_record_core.detectors import team_match
+        steps = [
+            {**step(180), "targets": {"own": [1, 0, 0], "opp": [0, 0, 0]}, "en": {"en": 85.0, "low": False}},
+            step(179),
+        ]
+        out = run(steps)
+        self.assertIn("en", out["summary"])
+        spectated = team_match.spectated_timeline(out)
+        self.assertNotIn("en", spectated["summary"])
+        self.assertIn("targets", spectated["summary"])
 
 
 class ReadTargetsTest(unittest.TestCase):

@@ -1,5 +1,5 @@
 """
-シングル戦（1 対 1）の試合の流れをラウンドごとにまとめる（読み取りは single_hud.py）
+シングル戦（1 対 1）の試合の流れをラウンドごとにまとめる（読み取りは single_hud.py・en_gauge.py）
 
 試合中（または録画から）、画面を順に渡す（observe）。最後に finish() でラウンドごとの推移と出来事にする。
 
@@ -11,7 +11,7 @@ finish() の返り値:
         "n": 1,               # ラウンド番号（1 始まり。短すぎるラウンドを除いたあとで振る）
         "limit": 180,         # そのラウンドの最大の残り時間（秒）
         "start_t": 1234.5,    # 経過 0 秒にあたる t（残り時間が 1 減った変わり目から逆算。無ければ limit だった最初の標本の t）
-        "samples": [[経過秒, 自分の AP, 相手の AP, 自分の衝撃値, 相手の衝撃値], ...],
+        "samples": [[経過秒, 自分の AP, 相手の AP, 自分の衝撃値, 相手の衝撃値, 自分の EN], ...],  # 自分の EN は 0〜100 の整数（無ければ None。古いデータは 5 要素）
         "events": [[種類, 経過秒, "own" | "opp"], ...],  # 種類: "stagger" / "pa"（パルスアーマー）/ "ta"（ターミナルアーマー）。経過秒は 0.1 秒まで
         "loser": "own" | "opp" | None,
       }
@@ -28,7 +28,7 @@ from typing import Optional
 
 import numpy as np
 
-from ravens_record_core.detectors import single_hud, team_hud
+from ravens_record_core.detectors import en_gauge, single_hud, team_hud
 
 FORMAT_VERSION = 1
 
@@ -88,6 +88,7 @@ class _RawSample:
     opp_red_bg: bool = False
     own_blue: float = 0.0     # 衝撃値のバーが水色の割合（TA・PA）
     opp_blue: float = 0.0
+    own_en: Optional[float] = None  # 自分の EN 残量（0〜100。読めなければ None）
 
 
 def _median_or_none(vals: list[float]) -> Optional[float]:
@@ -130,7 +131,7 @@ def _smooth_impacts(raw: list[_RawSample]) -> list[_RawSample]:
     own = despike([s.own_imp for s in raw])
     opp = despike([s.opp_imp for s in raw])
     return [_RawSample(s.t, s.rem, s.own_ap, s.opp_ap, own[i], opp[i], s.own_red, s.opp_red, s.own_red_bg, s.opp_red_bg,
-                       s.own_blue, s.opp_blue)
+                       s.own_blue, s.opp_blue, s.own_en)
             for i, s in enumerate(raw)]
 
 
@@ -202,7 +203,7 @@ def _apply_staggers(raw: list[_RawSample], start_t: float) -> tuple[list[_RawSam
                           if (raw[j].own_red if side == "own" else raw[j].opp_red)
                           and not (raw[j].own_red_bg if side == "own" else raw[j].opp_red_bg)), max(end, i + 1))
     out = [_RawSample(s.t, s.rem, s.own_ap, s.opp_ap, imps["own"][i], imps["opp"][i], s.own_red, s.opp_red, s.own_red_bg, s.opp_red_bg,
-                      s.own_blue, s.opp_blue)
+                      s.own_blue, s.opp_blue, s.own_en)
            for i, s in enumerate(raw)]
     events.sort(key=lambda e: (e[0], 0 if e[1] == "own" else 1))
     return out, [["stagger", sec, side] for sec, side in events]
@@ -312,13 +313,14 @@ def _build_round(raw: list[_RawSample], n: int) -> Optional[dict]:
     opp_aps = [_median_or_none([s.opp_ap for s in by_sec[sec] if s.opp_ap is not None]) for sec in secs]
     own_imps = [_max_or_none([s.own_imp for s in by_sec[sec] if s.own_imp is not None]) for sec in secs]
     opp_imps = [_max_or_none([s.opp_imp for s in by_sec[sec] if s.opp_imp is not None]) for sec in secs]
+    own_ens = [_median_or_none([s.own_en for s in by_sec[sec] if s.own_en is not None]) for sec in secs]
 
     own_aps = _fix_ap_outliers(own_aps)
     opp_aps = _fix_ap_outliers(opp_aps)
 
     samples = [
-        [sec, _round_int(own_ap), _round_int(opp_ap), _round_int(own_imp), _round_int(opp_imp)]
-        for sec, own_ap, opp_ap, own_imp, opp_imp in zip(secs, own_aps, opp_aps, own_imps, opp_imps)
+        [sec, _round_int(own_ap), _round_int(opp_ap), _round_int(own_imp), _round_int(opp_imp), _round_int(own_en)]
+        for sec, own_ap, opp_ap, own_imp, opp_imp, own_en in zip(secs, own_aps, opp_aps, own_imps, opp_imps, own_ens)
     ]
     return {
         "n": n,
@@ -417,6 +419,7 @@ class SingleFlow:
                 self._current = []
                 self._round_max = None
 
+        en = en_gauge.read_en(f)
         self._current.append(_RawSample(
             t=float(t),
             rem=int(rem),
@@ -430,6 +433,7 @@ class SingleFlow:
             opp_red_bg=bool(opp_bar.get("red_bg")),
             own_blue=float(own_bar.get("blue") or 0.0),
             opp_blue=float(opp_bar.get("blue") or 0.0),
+            own_en=en["en"] if en is not None else None,
         ))
         self._last_rem = int(rem)
         self._last_t = float(t)

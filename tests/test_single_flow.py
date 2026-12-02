@@ -22,10 +22,12 @@ def _step(
     opp_red: bool = False,
     opp_red_bg: bool = False,
     opp_blue: float = 0.0,
+    own_en: float | None = None,
 ) -> dict:
     bars = {"own": {"ap": own_ap, "imp": own_imp, "red": own_red},
             "opp": {"ap": opp_ap, "imp": opp_imp, "red": opp_red, "red_bg": opp_red_bg, "blue": opp_blue}}
-    return {"t": t, "timer": timer, "bars": bars}
+    en = {"en": own_en, "low": own_en < 25.0} if own_en is not None else None
+    return {"t": t, "timer": timer, "bars": bars, "en": en}
 
 
 def _run(steps: list[dict]) -> dict:
@@ -36,6 +38,7 @@ def _run(steps: list[dict]) -> dict:
         mock.patch.object(single_flow.team_hud, "to_1080", side_effect=lambda f: f),
         mock.patch.object(single_flow.single_hud, "read_timer", side_effect=lambda f, max_sec=300: cur.get("timer")),
         mock.patch.object(single_flow.single_hud, "read_bars", side_effect=lambda f: cur.get("bars")),
+        mock.patch.object(single_flow.en_gauge, "read_en", side_effect=lambda f: cur.get("en")),
     ):
         flow = SingleFlow()
         for st in steps:
@@ -116,8 +119,8 @@ class SingleFlowProcessingTest(unittest.TestCase):
         out = _run(steps)
         r = out["rounds"][0]
         self.assertEqual(r["start_t"], 10.0)
-        # own_ap 中央値 = 83.0、opp_ap 中央値 = 97.0、own_imp 最大値 = 88.6 → 89、opp_imp 最大値 = 20
-        self.assertEqual(r["samples"][0], [0, 83, 97, 89, 20])
+        # own_ap 中央値 = 83.0、opp_ap 中央値 = 97.0、own_imp 最大値 = 88.6 → 89、opp_imp 最大値 = 20、own_en = None
+        self.assertEqual(r["samples"][0], [0, 83, 97, 89, 20, None])
 
     def test_replaces_ap_outlier_when_neighbors_are_close(self):
         # 2 秒目（50）は前後（100, 98）から 15 以上離れ、前後差が 2（<= 5）なので平均 99 に置きかわる
@@ -301,7 +304,28 @@ class SingleFlowProcessingTest(unittest.TestCase):
         r = out["rounds"][0]
         self.assertEqual(r["limit"], 179)
         self.assertEqual(r["start_t"], 1.0)
-        self.assertEqual(r["samples"][0], [0, 100, None, 10, None])
+        self.assertEqual(r["samples"][0], [0, 100, None, 10, None, None])
+
+    def test_aggregates_per_second_en_median(self):
+        """samples の 6 番目（index 5）に秒ごとの自分の EN の中央値（整数、読めなければ None）が入る"""
+        steps = [
+            # 経過 0 秒: 90.0 / 80.0 / 82.0 / None → 中央値 82
+            _step(10.00, 180, own_en=90.0),
+            _step(10.25, 180, own_en=80.0),
+            _step(10.50, 180, own_en=82.0),
+            _step(10.75, 180, own_en=None),
+            # 経過 1 秒: 70.4 / 70.8 → 中央値 70.6 → 71
+            _step(11.00, 179, own_en=70.4),
+            _step(11.50, 179, own_en=70.8),
+            # 経過 2 秒: 読めない → None
+            _step(12.00, 178, own_en=None),
+            # 経過 3〜4 秒
+            _step(13.00, 177, own_en=50.0),
+            _step(14.00, 176, own_en=40.0),
+        ]
+        out = _run(steps)
+        r = out["rounds"][0]
+        self.assertEqual([row[5] for row in r["samples"]], [82, 71, None, 50, 40])
 
 
 if __name__ == "__main__":

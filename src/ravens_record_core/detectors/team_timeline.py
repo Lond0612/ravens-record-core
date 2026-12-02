@@ -1,5 +1,5 @@
 """
-チーム戦の試合の流れ（タイムライン）をまとめる（v1.8〜。読み取りは team_hud.py）
+チーム戦の試合の流れ（タイムライン）をまとめる（v1.8〜。読み取りは team_hud.py・en_gauge.py）
 
 試合中、約 1 秒ごとに画面を渡す（observe）。試合の終わりに、リザルト画面の読み取りと合わせて、記録にする（finish）。
 
@@ -25,6 +25,8 @@
   targets: {"own": [1番, 2番, 3番], "opp": [...]} 被ターゲット数（その機体をロックしていた敵の数）の、試合の秒ごとの並び。
       1 秒 1 文字の "0"〜"3"（読めなかった秒は "."）。own = 自チーム（画面の左の欄）・opp = 相手（右の欄）。
       読み取りは約 1 秒ごとなので、読めなかった秒は、TARGET_FILL_SEC 秒以内の直前の値で埋める
+  en: 自分の EN 残量（0〜100 の整数。読めなかった秒は null）の、試合の秒ごとの並び（長さは試合の長さ。
+      同じ秒に複数回読めたときは中央値。一度も読めなければ入れない。観戦では spectated_timeline が除く）
 """
 
 from __future__ import annotations
@@ -35,7 +37,7 @@ from typing import Optional
 
 import numpy as np
 
-from ravens_record_core.detectors import match_end, team_hud
+from ravens_record_core.detectors import en_gauge, match_end, team_hud
 
 MATCH_SEC = 180
 MAX_STEP = 400          # 1 回の読み取りで増えうるポイントの上限（それより大きい増えは読み誤り）
@@ -81,6 +83,7 @@ class TeamTimeline:
         self.events: list[list] = []
         self.feed_seen: deque = deque()   # (時刻, その回に見えた行の数え)
         self.target_reads: dict[int, dict] = {}   # 試合の秒 → その秒に最後に読めた被ターゲット数
+        self.en_reads: dict[int, list[float]] = {}   # 試合の秒 → その秒に読めた自分の EN（0〜100）
         self.ta_active: dict[tuple[str, int], bool] = {}
         self.ta_pending: dict[tuple[str, int], float] = {}
         self.ta_off: dict[tuple[str, int], int] = {}
@@ -141,10 +144,14 @@ class TeamTimeline:
         if ta is not None and 0 <= t < self.match_sec:
             self._update_ta(t, ta)
 
+        en = en_gauge.read_en(f)
+        if en is not None and 0 <= t < self.match_sec:
+            self.en_reads.setdefault(int(t), []).append(en["en"])
+
         rebooting = team_hud.is_rebooting(f)
         if self.debug is not None:
             self.debug.append({"wall": round(wall, 2), "t": t, "timer": remaining, **reads, "feed": feed, "reboot": rebooting,
-                               "targets": targets, "ta": ta,
+                               "targets": targets, "ta": ta, "en": en["en"] if en is not None else None,
                                "emblem": [round(s, 3) for s in emblem_scores] if emblem_scores else None, "side": self.hud_side})
         if rebooting != self.rebooting:
             self.events.append(["r" if rebooting else "u", t])
@@ -220,6 +227,9 @@ class TeamTimeline:
         targets = self._target_series()
         if targets is not None:
             summary["targets"] = targets
+        en = self._en_series()
+        if en is not None:
+            summary["en"] = en
         return {"timeline": timeline, "summary": summary}
 
     def _ta_timeline(self, own_side: Optional[str]) -> list[list]:
@@ -246,6 +256,15 @@ class TeamTimeline:
                 for i in range(3):
                     out[side][i].append(str(last[side][i]) if last is not None else ".")
         return {side: ["".join(chars) for chars in slots] for side, slots in out.items()}
+
+    def _en_series(self) -> Optional[list[Optional[int]]]:
+        """自分の EN の、試合の秒ごとの並び（summary の en。0〜100 の整数、読めなかった秒は None）。一度も読めていなければ None"""
+        if not self.en_reads:
+            return None
+        return [
+            int(round(float(np.median(self.en_reads[sec])))) if sec in self.en_reads else None
+            for sec in range(self.match_sec)
+        ]
 
     def _point_events(self) -> list[list]:
         """ポイントの変化を、近い時刻どうしまとめて ["p", t, 自チーム, 相手, 自チームの増え, 自分の増え, 相手の増え]"""

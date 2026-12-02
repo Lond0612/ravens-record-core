@@ -294,7 +294,7 @@ def build_spectated_payload(started_at, ended_at, alpha: int, beta: int, result:
 
 def spectated_timeline(detail: dict) -> dict:
     """観戦の試合の流れ（TeamTimeline.finish を、自チーム = ALPHA として読んだもの）から、観戦では意味の無いものを除く:
-    自分の SCORE の増え（左下の SCORE は、カメラが追っている人の点数）・自分の REBOOTING・自分の番号と撃破の数"""
+    自分の SCORE の増え（左下の SCORE は、カメラが追っている人の点数）・自分の REBOOTING・自分の番号と撃破の数・自分の EN"""
     timeline = []
     for e in detail.get("timeline") or []:
         if e[0] in ("r", "u"):
