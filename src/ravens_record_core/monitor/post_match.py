@@ -31,11 +31,20 @@ from ravens_record_core.monitor.rate_reader import (
 )
 from ravens_record_core.system import aspect_probe
 
+ABORTED_SHORT_SEC = 60.0  # スコアが一度も読めず、試合開始からこの秒数より早くロビーに戻ったら、試合が流れたとみなす
+
 
 def match_aborted(session) -> bool:
-    """スコアが無く、対戦の前後でレートが変わっていない（試合が流れた）か"""
-    no_score = session.score_my is None or session.score_enemy is None
-    return no_score and session.rate_before is not None and session.rate_before == session.rate_after
+    """スコアが無く、試合が流れたとみなせるか。
+    - 対戦の前後でレートが変わっていない（S ランク）
+    - 試合開始（IN_MATCH）から ABORTED_SHORT_SEC より早くロビーに戻った（S ランク以外はレートで比べられないため。
+      相手の切断などで、紹介の映像の途中や直後にロビーへ戻される。ふつうの試合はこの時間では終わらない）"""
+    if session.score_my is not None and session.score_enemy is not None:
+        return False
+    if session.rate_before is not None and session.rate_before == session.rate_after:
+        return True
+    in_match_sec = getattr(session, "in_match_sec", None)
+    return session.score_my is None and session.score_enemy is None and in_match_sec is not None and in_match_sec < ABORTED_SHORT_SEC
 
 
 MISSED_STRIPS_KEEP = 5  # スコアを読めなかった試合の、直近の帯の画像を残す試合の数
@@ -72,6 +81,7 @@ def wait_for_post_match_and_close_session(ctx: MonitorContext, match_session: Ma
     ctx.set_status("post_match", "試合終了。結果を保存しています", "status.postMatch")
     log("[待機] 試合終了（または中断）を検知しました。リザルト画面通過後のSINGLEロビー復帰を0.2秒間隔で監視します...")
     game_closed = _wait_for_lobby_return(ctx)  # AC6 を閉じた（利用者の操作。読み取りの問題にしない）
+    match_session.note_lobby_return()
 
     match_session.score_basis = _load_score(match_session)
     # 試合中に、ゲームが最小化されていた時間（ScoreDetector が数える）。大半が最小化なら、読めなかったのはそのため
@@ -223,7 +233,10 @@ def _settle(ctx: MonitorContext, match_session: MatchSession, window_time: dict 
     verdict = settle_verdict(match_session, mostly_minimized, game_closed)
     if verdict == VERDICT_ABORTED:
         # スコアが無く、レートも変わっていない: 試合が流れた（ロード中・試合の途中の切断など）。読み取りの問題ではない
-        log("[情報] スコアが無く、対戦の前後でレートが変わっていないため、試合が流れたとみなします。")
+        if match_session.rate_before is not None and match_session.rate_before == match_session.rate_after:
+            log("[情報] スコアが無く、対戦の前後でレートが変わっていないため、試合が流れたとみなします。")
+        else:
+            log(f"[情報] スコアが無く、試合の開始から {match_session.in_match_sec:.0f} 秒でロビーに戻ったため、試合が流れたとみなします。")
     elif verdict == VERDICT_MOSTLY_MINIMIZED:
         # ゲームの画面が映っていなかった。理由は上のイベントで知らせている
         log("[情報] 試合のほとんどでゲームが最小化されていました。")

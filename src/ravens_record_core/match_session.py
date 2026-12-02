@@ -40,6 +40,7 @@ close() が完了するまで次の MatchSession を作ってはならない（�
 
 import json
 import os
+import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum, auto
@@ -119,6 +120,9 @@ class MatchSession:
     ended_at: Optional[datetime] = field(default=None, init=False)     # close() の日時
     score_basis: Optional[str] = field(default=None, init=False)       # スコアの根拠（ScoreDetector の basis）
     app_version: Optional[str] = field(default=None, init=False)       # 使う側のアプリのバージョン
+    # 試合開始（IN_MATCH）から、試合のあとロビーに戻るまでの秒数（post_match が入れる。試合が流れたかの判定に使う。保存しない）
+    in_match_sec: Optional[float] = field(default=None, init=False)
+    _in_match_at: Optional[float] = field(default=None, init=False, repr=False)  # IN_MATCH にした時刻（time.monotonic）
 
     # -------------------------------------------------------------------------
     # クラスメソッド
@@ -153,6 +157,7 @@ class MatchSession:
                 f"[MatchSession] mark_match_started() を OPEN 以外の状態で呼び出しました: {self.state}"
             )
         self.state = SessionState.IN_MATCH
+        self._in_match_at = time.monotonic()
         _log_info(f"[MatchSession] セッション {self.session_id}: 試合開始 (IN_MATCH)。")
 
     def close(self) -> Optional[str]:
@@ -200,6 +205,11 @@ class MatchSession:
     # -------------------------------------------------------------------------
     # プロパティ・内部ユーティリティ
     # -------------------------------------------------------------------------
+
+    def note_lobby_return(self) -> None:
+        """試合のあと、ロビーに戻った（または待つのをやめた）ときに呼ぶ。試合開始からの秒数を in_match_sec に入れる"""
+        if self._in_match_at is not None:
+            self.in_match_sec = time.monotonic() - self._in_match_at
 
     @property
     def is_closed(self) -> bool:

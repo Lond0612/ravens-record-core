@@ -59,6 +59,31 @@ class AbortedTest(unittest.TestCase):
         self.assertFalse(post_match.match_aborted(session(rate=(1522, None))))               # 対戦後を読めなかった
         self.assertFalse(post_match.match_aborted(session(rate=(None, None))))
 
+    def test_quick_lobby_return_without_score_is_aborted(self):
+        # S ランク以外（レートで比べられない）: 相手の切断などで、試合の開始からすぐロビーへ戻された
+        s = session()
+        s.in_match_sec = 48.0
+        self.assertTrue(post_match.match_aborted(s))
+
+    def test_long_match_without_score_is_not_aborted(self):
+        s = session()
+        s.in_match_sec = post_match.ABORTED_SHORT_SEC + 1
+        self.assertFalse(post_match.match_aborted(s))  # ふつうの長さの試合でスコアを読めなかった（読み取りの問題）
+
+    def test_quick_return_with_score_is_not_aborted(self):
+        s = session(score=(0, 2))
+        s.in_match_sec = 30.0
+        self.assertFalse(post_match.match_aborted(s))
+
+    def test_in_match_sec_from_lobby_return(self):
+        s = ms.MatchSession()
+        self.assertIsNone(s.in_match_sec)
+        s.note_lobby_return()
+        self.assertIsNone(s.in_match_sec)  # 試合が始まっていない
+        s.mark_match_started()
+        s.note_lobby_return()
+        self.assertGreaterEqual(s.in_match_sec, 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
