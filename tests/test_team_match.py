@@ -100,6 +100,20 @@ class PayloadTest(unittest.TestCase):
     def test_nothing_read(self):
         self.assertIsNone(self.payload(None, None, None)["result"])
 
+    def test_own_row_missing_uses_hud_side_outcome(self):
+        # 自分の行の白い枠が見つからない（own_side None）が、試合中の画面で読んだ陣営の勝敗がリザルト画面にある
+        r = result(own_side=None)
+        r.outcomes = {"ALPHA": "lose", "BETA": "win"}
+        p = self.payload(r, "win", "BETA")
+        self.assertEqual((p["result"], p["result_basis"], p["own_side"], p["own_points"], p["opp_points"], p["own_score"]),
+                         ("win", "result_screen", "BETA", 847, 610, None))
+
+    def test_own_row_missing_and_banner_disagrees_uses_banner(self):
+        r = result(own_side=None)
+        r.outcomes = {"ALPHA": "lose", "BETA": "win"}
+        p = self.payload(r, "lose", "BETA")
+        self.assertEqual((p["result"], p["result_basis"]), ("lose", "banner"))
+
 
 class Recorder(Hooks):
     def __init__(self):

@@ -318,6 +318,11 @@ def build_payload(played_at, ended_at, result: Optional[TeamResult], banner_outc
     opp_side = None if own_side is None else ("BETA" if own_side == "ALPHA" else "ALPHA")
     opp = r.points.get(opp_side) if opp_side else None
     outcome = r.result if r.own_side else None
+    if outcome is None and own_side is not None and r.outcomes.get(own_side) in ("win", "lose") \
+            and banner_outcome in (None, r.outcomes.get(own_side)):
+        # 自分の行の白い枠は見つからなかったが、試合中の画面で読んだ自分の陣営の勝敗がリザルト画面で読めた
+        # （試合の終わりの帯とも食い違わない）。リザルト画面の勝敗を使う（自分のポイントは分からないまま）
+        outcome = r.outcomes[own_side]
     basis = "result_screen" if outcome else None
     if outcome is None and banner_outcome in ("win", "lose"):
         outcome, basis = banner_outcome, "banner"
