@@ -15,6 +15,7 @@ from ravens_record_core import __version__
 from ravens_record_core.detectors.loading_sequence_detector import capture_frame_with_fallback
 from ravens_record_core.detectors.mode_detector import detect_current_screen_mode
 from ravens_record_core.detectors.rate_detector import capture_stable_rate
+from ravens_record_core.hooks import VERDICT_ABORTED
 from ravens_record_core.match_session import MatchSession
 from ravens_record_core.monitor.base import MonitorContext, is_process_running, log, log_block
 from ravens_record_core.monitor.children import (
@@ -49,6 +50,8 @@ HEARTBEAT_INTERVAL_SEC = 600.0
 # ロビーの見出しが読めない時間がこれだけ続いたら、ランクマッチのロビーを離れた（メニュー・ガレージなど）とみなす。
 # マッチング中・チャット中などに見出しが少し読めないことがあるため、長めにとる
 SCREEN_MODE_LOST_SEC = 30.0
+# ランクマッチの試合の途中で、文字読みだけで TEAM と読めたとき、この秒数以内にもう一度読めたらチーム戦とみなす
+TEAM_CONFIRM_SEC = 15.0
 
 class Monitor:
     """監視ループの状態（進行中の試合・スコアの監視プロセス）と、1 周ごとの処理"""
@@ -68,6 +71,8 @@ class Monitor:
         # いまいる対戦の種類（on_screen_mode で知らせる）と、最後に見出しを読めた時刻
         self.screen_mode: str | None = None
         self.last_header_at = 0.0
+        # ランクマッチ（SINGLE）の試合の途中で、文字読み（Tesseract）で TEAM と読めた時刻（2 回続けて読めたら、チーム戦とみなす）
+        self.team_read_in_match_at: float | None = None
 
     # ---- 全体 ---------------------------------------------------------------
 
@@ -153,8 +158,19 @@ class Monitor:
             self.last_header_at = time.monotonic()
             ctx.set_status("ac6_detected", "AC6を検出しました。ロビー画面を待機中です", "status.ac6Detected")
         elif current_mode == "TEAM":
-            if self.detector_process is not None:
+            if self._match_in_progress():
+                if not self._team_confirmed_in_match(mode_result.raw_text, now):
+                    return IN_MATCH_INTERVAL_SEC if self.detector_process is not None else CHECK_INTERVAL_SEC
+                # ランクマッチ（SINGLE）として記録を始めた対戦が、チーム戦だった。スコアの監視を止めるだけだと、
+                # 記録が開いたまま残り、チーム戦のロビーの処理に移れない（次に SINGLE を読むまで、チーム戦を記録できない）。
+                # シングル戦としては記録せず、閉じる（試合が流れたときと同じく、診断ログは求めず、クリップは捨てる）
+                log(f"[モード判定] ランクマッチ（SINGLE）の記録の途中で TEAM戦を判定したため、この記録を破棄します (raw='{mode_result.raw_text}')。")
+                self.stop_score_detector()
+                ctx.hooks.on_match_settled(self.match_session, VERDICT_ABORTED, None)
+                self._discard_match()
+            elif self.detector_process is not None:
                 log("[モード判定] TEAM戦を判定したため、ScoreDetector を停止します。")
+            self.team_read_in_match_at = None
             self.stop_score_detector()
             if not ctx.config.record_team:
                 ctx.set_status("ac6_detected", "TEAM戦のため記録対象外です", "status.teamNotRecorded")
@@ -201,6 +217,15 @@ class Monitor:
 
     def _match_in_progress(self) -> bool:
         return bool(self.match_session and not self.match_session.is_closed)
+
+    def _team_confirmed_in_match(self, raw_text: str, now: float) -> bool:
+        """ランクマッチの試合の途中で読めた TEAM を、信じてよいか。
+        見出しの形（[形]）で読めたらすぐ。文字読みだけのときは、TEAM_CONFIRM_SEC 以内に 2 回読めたら
+        （試合中の画面の文字を、たまたま TEAM と読み違えることがあるため）"""
+        if raw_text.startswith("[形]"):
+            return True
+        prev, self.team_read_in_match_at = self.team_read_in_match_at, now
+        return prev is not None and now - prev <= TEAM_CONFIRM_SEC
 
     # ---- 待機中 --------------------------------------------------------------
 

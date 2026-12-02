@@ -57,5 +57,24 @@ class ScreenModeTests(unittest.TestCase):
         self.assertEqual(self.hooks.modes, ["team"])
 
 
+class TeamInRankedMatchTests(unittest.TestCase):
+    """ランクマッチの試合の途中で TEAM と読めたときに、チーム戦とみなすか（_team_confirmed_in_match）"""
+
+    def setUp(self):
+        ctx = monitor_base.MonitorContext(Config(trigger_exe="nonexistent_rrc_test.exe"), hooks=Hooks())
+        self.monitor = monitor_loop.Monitor(ctx)
+
+    def test_shape_read_is_trusted_at_once(self):
+        self.assertTrue(self.monitor._team_confirmed_in_match("[形] TEAM", 0.0))
+
+    def test_text_read_needs_two_reads(self):
+        self.assertFalse(self.monitor._team_confirmed_in_match("RANK MATCH: TEAM", 0.0))
+        self.assertTrue(self.monitor._team_confirmed_in_match("RANK MATCH: TEAM", 5.0))
+
+    def test_text_reads_far_apart_are_not_trusted(self):
+        self.assertFalse(self.monitor._team_confirmed_in_match("TEAM", 0.0))
+        self.assertFalse(self.monitor._team_confirmed_in_match("TEAM", monitor_loop.TEAM_CONFIRM_SEC + 1))
+
+
 if __name__ == "__main__":
     unittest.main()
