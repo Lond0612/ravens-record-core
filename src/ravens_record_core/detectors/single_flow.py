@@ -60,14 +60,16 @@ STAGGER_IMP = 100.0           # スタッガー中の衝撃値（グラフでは
 
 # TA・PA（パルスアーマー）: 衝撃値のバーが水色になる（満タンから中央へ縮んで消える）。AP が空なら TA、残っていれば PA（任意で使う）。
 # （2026-12-01、11/30 の録画で確かめた）
-ARMOR_START = 0.6     # 水色がこの割合以上になったら始まり（始まりは満タン近く。縮んでいく途中の始まりは ARMOR_MERGE_SEC でまとめる）
+ARMOR_START = 0.6     # 水色がこの割合以上になったら始まり（始まりは満タン近く。同じ側に複数見つかれば、いちばん確からしい 1 つだけ）
 ARMOR_KEEP = 0.08      # この割合以上の水色が続く間は、同じ TA・PA（縮んでいくため）
 ARMOR_END_MISSES = 3   # 水色が無い標本がこの数続いたら終わり
 ARMOR_MIN_SEC = 0.75   # 水色がこの秒数以上続いたものだけ（景色の一瞬の水色を除く）
 ARMOR_AP_MIN = 0.5     # 始まりの AP（中央の値）がこれより大きければ PA、以下なら TA（TA の間は AP のバーが空になる）
 ARMOR_AP_SAMPLES = 4   # 始まりの AP を見る標本の数
 ARMOR_IMP_MAX = 3.0    # 水色の間に、黄〜橙の衝撃値がこれより多く見える標本が半分を超えたら、景色が水色に光っただけ
-ARMOR_MERGE_SEC = 10.0  # 同じ側で、この秒数以内に続いた同じ種類は 1 つにまとめる（PA は 10 秒続く）
+# コア拡張（PA・TA）は、1 フェーズに 1 回しか使えない（どちらか一方を積む）。同じ側の候補が複数見つかったら（景色や攻撃の光で
+# 水色に見えたものが混じる）、いちばん確からしい 1 つだけを残す: 水色が長く続いたもの（PA は約 10 秒かけて縮む）→ 始まりの水色が多いもの
+# （2026-12-04、1 フェーズに PA が 2〜7 回出ていた記録を受けて）
 
 # ラウンドの負け（最後の 3 標本で AP がこれ以下の側）
 LOSER_TAIL = 3
@@ -211,9 +213,10 @@ def _apply_staggers(raw: list[_RawSample], start_t: float) -> tuple[list[_RawSam
 
 def _armor_events(raw: list[_RawSample], start_t: float) -> list[tuple[float, str, str]]:
     """TA・PA の始まり [(経過秒, "ta" | "pa", 側)]。衝撃値のバーが水色になり（ARMOR_START 以上）、ARMOR_MIN_SEC 以上続いたもの。
-    始まりの AP が残っていれば PA、空なら TA"""
+    始まりの AP が残っていれば PA、空なら TA。コア拡張は 1 フェーズに 1 回なので、各側でいちばん確からしい 1 つだけを返す"""
     out: list[tuple[float, str, str]] = []
     for side in ("own", "opp"):
+        best: Optional[tuple[tuple[float, float], tuple[float, str, str]]] = None  # ((続いた秒数, 始まりの水色), 候補)
         i = 0
         while i < len(raw):
             blue = raw[i].own_blue if side == "own" else raw[i].opp_blue
@@ -232,14 +235,16 @@ def _armor_events(raw: list[_RawSample], start_t: float) -> list[tuple[float, st
             span = raw[start:end]
             imps = [(s.own_imp if side == "own" else s.opp_imp) for s in span]
             yellow = sum(1 for v in imps if v is not None and v > ARMOR_IMP_MAX)
-            if raw[end - 1].t - raw[start].t >= ARMOR_MIN_SEC and yellow * 2 <= len(span):
+            dur = raw[end - 1].t - raw[start].t
+            if dur >= ARMOR_MIN_SEC and yellow * 2 <= len(span):
                 aps = [a for a in ((s.own_ap if side == "own" else s.opp_ap) for s in raw[start:start + ARMOR_AP_SAMPLES]) if a is not None]
                 kind = "pa" if aps and float(np.median(aps)) > ARMOR_AP_MIN else "ta"
-                sec = _elapsed(raw[start].t, start_t)
-                prev = next((e for e in reversed(out) if e[1] == kind and e[2] == side), None)
-                if prev is None or sec - prev[0] > ARMOR_MERGE_SEC:
-                    out.append((sec, kind, side))
+                score = (dur, raw[start].own_blue if side == "own" else raw[start].opp_blue)
+                if best is None or score > best[0]:
+                    best = (score, (_elapsed(raw[start].t, start_t), kind, side))
             i = end
+        if best is not None:
+            out.append(best[1])
     return out
 
 

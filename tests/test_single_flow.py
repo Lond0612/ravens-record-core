@@ -249,6 +249,20 @@ class SingleFlowProcessingTest(unittest.TestCase):
     def test_ta_when_blue_and_ap_empty(self):
         self.assertEqual(_run(self._armor_steps(ap=0.0))["rounds"][0]["events"], [["ta", 3.0, "opp"]])
 
+    def test_only_the_longest_armor_per_side_in_a_round(self):
+        """コア拡張は 1 フェーズに 1 回: 同じ側に水色が 2 回見えたら、長く続いたほう（あとの 4 秒）だけを残す"""
+        steps = self._armor_steps(blue_count=6)  # 3.0 秒から 1.5 秒の水色
+        t0 = steps[-1]["t"] + 5.0
+        for k in range(16):  # あとから 4 秒の水色
+            t = t0 + k * 0.25
+            steps.append(_step(t, 180 - int(t), opp_ap=60.0, opp_imp=None, opp_blue=max(0.1, 0.95 - k * 0.05)))
+        for k in range(8):
+            t = t0 + 4.0 + k * 0.25
+            steps.append(_step(t, 180 - int(t), opp_ap=60.0, opp_imp=0.0))
+        events = _run(steps)["rounds"][0]["events"]
+        self.assertEqual([e[0] for e in events], ["pa"])
+        self.assertAlmostEqual(events[0][1], t0, delta=0.11)
+
     def test_short_blue_or_blue_with_impact_is_not_armor(self):
         """水色が一瞬だけ・水色の間も黄色の衝撃値が見える（景色が水色に光っただけ）は、PA・TA にしない"""
         self.assertEqual(_run(self._armor_steps(blue_count=2))["rounds"][0]["events"], [])
