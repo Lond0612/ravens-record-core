@@ -61,13 +61,18 @@ def samples_dir() -> Path:
 
 
 IN_MATCH_SCENE = "in_match"  # 試合中の画面（v2.4.3〜。横長の画面で、試合中の表示がどこに出るかを調べるため）
+# チーム戦の試合中の画面（v2.5.2〜。チーム戦では in_match を撮っていなかった。紹介の映像が長いので、検出から 2 分後と 4 分後の 2 枚）
+TEAM_MATCH_SCENE = "team_match"
+TEAM_MATCH_LATE_SCENE = "team_match_late"
+# あとから足した場面。ほかの場面を送った大きさでも、まだ集めるので、場面ごとに別の印にする
+OWN_MARKER_SCENES = (IN_MATCH_SCENE, TEAM_MATCH_SCENE, TEAM_MATCH_LATE_SCENE)
 
 
 def done_marker(size: str, scene: str = "") -> Path:
     """その画面の大きさの見本は、もう要らない（送った・送らないと決まった）という印。
     試合中の場面はあとから足したので、別の印にする（ほかの場面を送った大きさでも、試合中の画面はまだ集める）"""
-    if scene == IN_MATCH_SCENE:
-        return samples_dir() / f".done_{IN_MATCH_SCENE}_{size}"
+    if scene in OWN_MARKER_SCENES:
+        return samples_dir() / f".done_{scene}_{size}"
     return samples_dir() / f".done_{size}"
 
 

@@ -29,7 +29,7 @@ from ravens_record_core.monitor.base import MonitorContext, is_process_running, 
 from ravens_record_core.monitor.children import start_loading_watcher, stop_loading_watcher
 from ravens_record_core.monitor.match_start import wait_for_match_start
 from ravens_record_core.monitor.rate_reader import log_rate_failure, read_rate_after
-from ravens_record_core.system import screencap
+from ravens_record_core.system import aspect_probe, screencap
 
 # 対戦の開始の合図から、リザルト画面が出るまでを待つ最長の秒数（ロード約 1 分 ＋ 紹介 ＋ 試合 3 分 ＋ 余裕）
 TEAM_MATCH_MAX_SEC = 600.0
@@ -48,6 +48,8 @@ RESULT_WAIT_AFTER_BANNER_SEC = 25.0
 LOBBY_RETURN_TIMEOUT_SEC = 60.0
 # 試合中、自分の陣営（上の左の見出しの色）を読む間隔
 SIDE_READ_INTERVAL_SEC = 5.0
+# 16:9 に合わない画面の、試合中の見本（aspect_probe）を撮る時刻: 検出から 2 分後（ロードと紹介の映像のあと）と 4 分後
+ASPECT_PROBES = ((120.0, aspect_probe.TEAM_MATCH_SCENE), (240.0, aspect_probe.TEAM_MATCH_LATE_SCENE))
 # 調査用の控え（データの保存先に team_debug.flag があるときだけ。端末の中だけに残し、送らない）
 DEBUG_FLAG = "team_debug.flag"
 DEBUG_KEEP = 10                 # 残す試合の数（古いものから消す）
@@ -226,6 +228,8 @@ def _watch_until_result(ctx: MonitorContext, started: float, timeline: TeamTimel
     hud_side: str | None = None
     last_side_read = 0.0
     last_mode_check = 0.0
+    # 16:9 に合わない画面の、試合中の見本を撮る時刻（検出からの秒数, 場面）。撮ったものから消す
+    probes = list(ASPECT_PROBES)
     while True:
         if ctx.stop_requested() or not is_process_running(ctx.trigger_exe):
             log("[チーム戦] AC6 が閉じられた（または監視を止めた）ため、記録を中断します。")
@@ -239,6 +243,8 @@ def _watch_until_result(ctx: MonitorContext, started: float, timeline: TeamTimel
             log("[チーム戦] 試合の終わりを確認できないまま時間が過ぎました。記録しません。")
             return None
         frame = _capture(ctx)
+        if frame is not None and probes and elapsed >= probes[0][0] and banner is None:
+            aspect_probe.observe(frame, probes.pop(0)[1])
         if frame is not None:
             result = team_match.read_team_result(frame, with_map=False)
             if result is None and timeline is not None:

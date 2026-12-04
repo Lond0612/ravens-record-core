@@ -92,6 +92,20 @@ class AspectProbeTests(unittest.TestCase):
         aspect_probe.observe(frame(3440, 1440), aspect_probe.IN_MATCH_SCENE)
         self.assertEqual(list(aspect_probe.samples_dir().glob("*.png")), [])
 
+    def test_team_match_scenes_have_their_own_done_markers(self):
+        """チーム戦の試合中の場面も、ほかの場面や対戦中（in_match）を送り終えた大きさで集める（場面ごとに別の印）"""
+        aspect_probe.mark_done("7680x1440")
+        aspect_probe.mark_done("7680x1440", aspect_probe.IN_MATCH_SCENE)
+        aspect_probe.observe(frame(7680, 1440), aspect_probe.TEAM_MATCH_SCENE)
+        aspect_probe.observe(frame(7680, 1440), aspect_probe.TEAM_MATCH_LATE_SCENE)
+        names = sorted(p.name for p in aspect_probe.samples_dir().glob("*.png"))
+        self.assertEqual(names, ["team_match_7680x1440.png", "team_match_late_7680x1440.png"])
+        for n in names:
+            (aspect_probe.samples_dir() / n).unlink()
+        aspect_probe.mark_done("7680x1440", aspect_probe.TEAM_MATCH_SCENE)
+        aspect_probe.observe(frame(7680, 1440), aspect_probe.TEAM_MATCH_SCENE)
+        self.assertEqual(list(aspect_probe.samples_dir().glob("*.png")), [])
+
 
 if __name__ == "__main__":
     unittest.main()
