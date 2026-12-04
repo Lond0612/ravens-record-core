@@ -166,6 +166,15 @@ class GameAreaTest(unittest.TestCase):
         self.assertTrue(trimmed)
         self.assertTrue(abs(area.shape[1] - 1920) <= 4)
 
+    def test_hud_area_is_center_16_9_on_wide_full_picture(self):
+        """横いっぱいに描いている 7680x1440（帯が黒くない）でも、対戦中の表示は中央の 16:9 で読む。16:9 はそのまま"""
+        area, trimmed = screencap.hud_area(picture(7680, 1440))
+        self.assertTrue(trimmed)
+        self.assertEqual(area.shape[:2], (1440, 2560))
+        area, trimmed = screencap.hud_area(picture(1920, 1080))
+        self.assertFalse(trimmed)
+        self.assertEqual(area.shape[:2], (1080, 1920))
+
     def test_left_right_bands_are_trimmed_before_settled(self):
         # 比率が 16:9 でなければ、確定する前から比率で切る（これまでどおり）
         area, trimmed = screencap.game_area(boxed(2560, 1080, (320, 0, 2240, 1080)))

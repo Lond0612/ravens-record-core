@@ -789,7 +789,7 @@ def menu_area(img: Optional[np.ndarray]) -> tuple[Optional[np.ndarray], bool]:
     """ロビー・マッチングの表示・リザルト・紹介の映像を読むための 16:9 の画面と、切り出したかどうか（v1.4.12〜）。
     横長のモニター（21:9 など）でゲームが横いっぱいに描いているとき、これらの UI は中央の 16:9 に収まり、
     左右には景色が広く描かれるだけ（紹介の映像の見本で確かめた）。そのため、帯が黒くなくても中央の 16:9 を使う。
-    対戦中の表示（AP・帯など）は、横長で端に寄るかを確かめていないので、ここは使わない（game_area のまま）。"""
+    対戦中の表示（AP・残り時間・スコアのマスなど）も同じ（hud_area。7680x1440 の対戦中の見本で確かめた）。"""
     area, trimmed = game_area(img)
     if trimmed or area is None or area.ndim != 3 or area.size == 0:
         return area, trimmed
@@ -799,3 +799,10 @@ def menu_area(img: Optional[np.ndarray]) -> tuple[Optional[np.ndarray], bool]:
         x0 = (w - content_w) // 2
         return area[:, x0:x0 + content_w], True
     return area, False
+
+
+def hud_area(img: Optional[np.ndarray]) -> tuple[Optional[np.ndarray], bool]:
+    """対戦中の表示（AP・衝撃値・残り時間・スコアのマス・EN など）を読むための 16:9 の画面と、切り出したかどうか（v2.5.3〜）。
+    横長のモニターでゲームが横いっぱいに描いているとき、対戦中の表示も中央の 16:9 に収まり、左右は景色だけ
+    （2026-12-04、7680x1440 の対戦中の見本で、中央の 16:9 が 1920x1080 と同じ配置になることを確かめた）。中身は menu_area と同じ"""
+    return menu_area(img)

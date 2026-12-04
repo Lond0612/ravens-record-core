@@ -124,7 +124,7 @@ def _log(message: str) -> None:
 # ---------------------------------------------------------------------------
 
 def _crop(frame: np.ndarray, roi: tuple) -> np.ndarray:
-    frame, _ = screencap.game_area(frame)  # 黒い帯の内側に対する割合で切る
+    frame, _ = screencap.hud_area(frame)  # 黒い帯・横長のモニターの左右の内側に対する割合で切る
     h, w = frame.shape[:2]
     left, top, width, height = roi
     return frame[int(top * h):int((top + height) * h), int(left * w):int((left + width) * w)]

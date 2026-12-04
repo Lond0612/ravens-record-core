@@ -50,7 +50,7 @@ RESULT_ROWS = {
 
 
 def _crop(frame: np.ndarray, box: tuple) -> np.ndarray:
-    frame, _ = screencap.game_area(frame)  # 黒い帯の内側に対する割合で切る
+    frame, _ = screencap.hud_area(frame)  # 黒い帯・横長のモニターの左右の内側に対する割合で切る
     h, w = frame.shape[:2]
     x0, y0, x1, y1 = box
     return frame[int(y0 * h):int(y1 * h), int(x0 * w):int(x1 * w)]

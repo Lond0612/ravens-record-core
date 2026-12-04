@@ -112,8 +112,8 @@ _DIGITS = {f: _group(f) for f in ("own", "opp", "score", "timer")}
 # ---------------------------------------------------------------------------
 
 def to_1080(frame: np.ndarray) -> np.ndarray:
-    """黒い帯を除いた 16:9 の画面を、1920x1080 にそろえる"""
-    area, _ = screencap.game_area(frame)
+    """黒い帯・横長のモニターの左右を除いた 16:9 の画面を、1920x1080 にそろえる"""
+    area, _ = screencap.hud_area(frame)  # 横長のモニターでは中央の 16:9（対戦中の表示もそこにある）
     if area is None or area.size == 0:
         area = frame
     if area.shape[1] == W and area.shape[0] == H:
