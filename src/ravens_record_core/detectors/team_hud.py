@@ -61,6 +61,7 @@ TARGET_SLOT_Y = {"own": (550, 628, 706), "opp": (315, 385, 455)}
 TARGET_SEG_DY = (0, 22, 44)
 TARGET_SEG_ROWS = (3, 14)   # マスの中の、読む行（上端からの範囲。縁のにじみを避ける）
 TARGET_LIT = 40.0           # 光っているマス: 両脇の背景より、これだけ明るい（光っていないマスは背景より暗い）
+TARGET_PAD = 6              # 目盛りの列 x から、両脇の背景として読む左右の幅（target_contrast が読むのは x - 6 〜 x + 6）
 # TA（ターミナルアーマー）: 左右の欄の 2 本のバー（端の縁を避けた内側。行は各バーの中身の 3 行）
 TA_BAR_X = {"own": (196, 328), "opp": (1592, 1726)}
 TA_UPPER_Y = {"own": (594, 672, 750), "opp": (359, 429, 499)}   # 上のバー（衝撃値）の中身の上端
@@ -105,6 +106,8 @@ def _group(prefix: str) -> dict[str, np.ndarray]:
 
 
 _DIGITS = {f: _group(f) for f in ("own", "opp", "score", "timer")}
+# 流れる表示の番号（01〜03）のテンプレート（read_slot で毎回作り直さない）
+_SLOT_TEMPLATES = {k[len("slot"):]: v for k, v in _TEMPLATES.items() if k.startswith("slot")}
 
 
 # ---------------------------------------------------------------------------
@@ -241,7 +244,7 @@ def slot_image(f: np.ndarray, cy: int) -> np.ndarray:
 
 
 def read_slot(f: np.ndarray, cy: int) -> Optional[int]:
-    templates = {k[len("slot"):]: v for k, v in _TEMPLATES.items() if k.startswith("slot")}
+    templates = _SLOT_TEMPLATES
     if not templates:
         return None
     d, s = _best(slot_image(f, cy), templates)
@@ -269,7 +272,7 @@ def read_feed(f: np.ndarray) -> list[tuple[str, str, int]]:
 # ---------------------------------------------------------------------------
 
 def target_contrast(g: np.ndarray, x: int, y: int) -> float:
-    """目盛りの 1 マスの明るさ − 両脇の背景の明るさ（g: グレーの 1920x1080）"""
+    """目盛りの 1 マスの明るさ − 両脇の背景の明るさ（g: グレーの画像。x, y は g の中の座標）"""
     a, b = y + TARGET_SEG_ROWS[0], y + TARGET_SEG_ROWS[1]
     cell = float(g[a:b, x - 1:x + 2].mean())
     side = np.concatenate([g[a:b, x - 6:x - 3].ravel(), g[a:b, x + 4:x + 7].ravel()])
@@ -281,14 +284,18 @@ def read_targets(f: np.ndarray) -> Optional[dict[str, list[int]]]:
     f は to_1080 でそろえた画面（大きさが違えば None）"""
     if f is None or f.shape[0] != H or f.shape[1] != W:
         return None
-    g = _gray(f).astype(np.float32)
     out: dict[str, list[int]] = {}
     for side, x in TARGET_X.items():
+        # 画面全体ではなく、目盛りの列の周りの細い縦の帯だけをグレーにする（座標は帯の左上を 0 にそろえる）
+        ys = TARGET_SLOT_Y[side]
+        top, bottom = min(ys), max(ys) + max(TARGET_SEG_DY) + TARGET_SEG_ROWS[1]
+        left, right = x - TARGET_PAD, x + TARGET_PAD + 1
+        g = _gray(f[top:bottom, left:right]).astype(np.float32)
         counts = []
-        for y0 in TARGET_SLOT_Y[side]:
+        for y0 in ys:
             n = 0
             for dy in TARGET_SEG_DY:
-                if target_contrast(g, x, y0 + dy) < TARGET_LIT:
+                if target_contrast(g, x - left, y0 + dy - top) < TARGET_LIT:
                     break
                 n += 1
             counts.append(n)

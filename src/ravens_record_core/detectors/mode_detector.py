@@ -75,12 +75,13 @@ def find_target_window(exe_name: Optional[str] = None):
     """
     exe_name = exe_name or paths.trigger_exe()
     candidates = []
+    names: dict = {}  # この列挙の間の pid → プロセス名（同じプロセスの名前を何度も取得しない）
 
     def enum_handler(hwnd, _):
         if not win32gui.IsWindowVisible(hwnd):
             return
         # プロセス名で判定（名前を取得できないときは、ウィンドウのタイトルで判定する。gamewindow を参照）
-        if not gamewindow.is_game_window(hwnd, exe_name):
+        if not gamewindow.is_game_window(hwnd, exe_name, names):
             return
         left, top, right, bottom = win32gui.GetWindowRect(hwnd)
         area = max(0, right - left) * max(0, bottom - top)
@@ -241,27 +242,37 @@ def detect_mode(img_bgr: np.ndarray, in_match: bool = False) -> ModeResult:
     return ModeResult(mode=mode, raw_text=raw_text)
 
 
-def detect_current_screen_mode(target_exe: Optional[str] = None, monitor_index: int = 1, save_debug: bool = False,
-                               in_match: bool = False) -> ModeResult:
-    """AC6ウィンドウの中身を直接キャプチャしてモード判定する（裏に回っていても取得可能）。in_match は detect_mode を参照"""
+def capture_game_window(target_exe: Optional[str] = None) -> tuple[Optional[int], Optional[np.ndarray]]:
+    """(ゲームのウィンドウ, クライアント領域の画像)。ウィンドウが無ければ (None, None)、最小化中・撮れなければ画像が None。
+    画面の見張り（ScreenStateWatcher）は、1 回撮ったものを、モード・マッチング状態の両方の読み取りに渡す（shot。2 回撮らない）"""
     target_exe = target_exe or paths.trigger_exe()
     hwnd = find_target_window(target_exe)
+    if hwnd is None:
+        _debug_log(f"ウィンドウ未検出: プロセス '{target_exe}' が見つかりません")
+        return None, None
+    _debug_log(f"ウィンドウ検出: hwnd={hwnd}, title='{win32gui.GetWindowText(hwnd)}'")
+    if win32gui.IsIconic(hwnd):
+        return hwnd, None
+    # 手前なら画面から直接（DXGI）、裏なら PrintWindow で撮る（screencap.grab_client。PrintWindow だけだと古い画面が返り続けることがある）
+    window_img = screencap.grab_client(hwnd)
+    if window_img is None:
+        _debug_log("PrintWindowによるキャプチャに失敗（クライアント領域取得不可）")
+    return hwnd, window_img
+
+
+def detect_current_screen_mode(target_exe: Optional[str] = None, monitor_index: int = 1, save_debug: bool = False,
+                               in_match: bool = False, shot: Optional[tuple] = None) -> ModeResult:
+    """AC6ウィンドウの中身を直接キャプチャしてモード判定する（裏に回っていても取得可能）。in_match は detect_mode を参照。
+    shot: capture_game_window で撮ったもの（渡されたら、撮り直さずに使う）"""
+    target_exe = target_exe or paths.trigger_exe()
+    hwnd, window_img = shot if shot is not None else capture_game_window(target_exe)
     roi_img = None
     source = "unknown"
 
-    if hwnd is not None:
-        _debug_log(f"ウィンドウ検出: hwnd={hwnd}, title='{win32gui.GetWindowText(hwnd)}'")
-        if not win32gui.IsIconic(hwnd):
-            # 手前なら画面から直接（DXGI）、裏なら PrintWindow で撮る（screencap.grab_client。PrintWindow だけだと古い画面が返り続けることがある）
-            window_img = screencap.grab_client(hwnd)
-            if window_img is not None:
-                window_img, _ = screencap.menu_area(window_img)  # 黒い帯・横長のモニターの左右を除く（MatchStatusDetector と同じ）
-                roi_img = _crop_roi_percent(window_img, MODE_ROI_PERCENT)
-                source = "ac6_window_printwindow"
-            else:
-                _debug_log("PrintWindowによるキャプチャに失敗（クライアント領域取得不可）")
-    else:
-        _debug_log(f"ウィンドウ未検出: プロセス '{target_exe}' が見つかりません")
+    if window_img is not None:
+        window_img, _ = screencap.menu_area(window_img)  # 黒い帯・横長のモニターの左右を除く（MatchStatusDetector と同じ）
+        roi_img = _crop_roi_percent(window_img, MODE_ROI_PERCENT)
+        source = "ac6_window_printwindow"
 
     if roi_img is None:
         if not screencap.monitor_fallback_allowed(hwnd):

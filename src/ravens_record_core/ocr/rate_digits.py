@@ -16,6 +16,8 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
+from ravens_record_core.ocr import shape_match
+
 try:
     from ravens_record_core.ocr.rate_digit_templates import GLYPH_H, GLYPH_W, TEMPLATES
 except ImportError:  # テンプレートは同梱しない（ゲームの画面から作るため）。scripts/make_rate_digit_templates.py で作れる。無ければこの経路は読まない
@@ -72,19 +74,17 @@ def normalize_glyph(glyph: np.ndarray) -> np.ndarray:
 
 
 def _score(a: np.ndarray, b: np.ndarray) -> float:
-    a = a - a.mean()
-    b = b - b.mean()
-    denom = float(np.sqrt((a * a).sum() * (b * b).sum()))
-    return float((a * b).sum() / denom) if denom > 0 else 0.0
+    """正規化相互相関（-1〜1）"""
+    return shape_match._score(a, b)
 
 
 def classify_glyph(glyph: np.ndarray) -> tuple[str | None, float]:
-    """いちばん近い数字と、その近さ（-1〜1）"""
-    target = normalize_glyph(glyph)
+    """いちばん近い数字と、その近さ（-1〜1）。target は 1 回だけ、テンプレートは初めて使うときに 1 回だけ正規化して、内積で比べる"""
+    target = shape_match.unit_vector(normalize_glyph(glyph))
     best_digit, best = None, -1.0
     for digit, samples in TEMPLATES.items():
         for sample in samples:
-            s = _score(target, sample)
+            s = float(np.dot(target, shape_match.template_unit(sample)))
             if s > best:
                 best_digit, best = digit, s
     return best_digit, best

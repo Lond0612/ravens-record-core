@@ -125,15 +125,19 @@ def is_process_running(target_file: str) -> bool:
     target_name = os.path.basename(target_file).lower()
 
     try:
-        for proc in psutil.process_iter(['name', 'exe']):
+        # 名前だけで列挙する（'exe' も求めると、全プロセスを開いて実行ファイルの場所を読むため重い）。
+        # 名前を取得できなかったプロセスだけ、実行ファイルの場所でも確かめる
+        for proc in psutil.process_iter(['name']):
             try:
                 pname = proc.info['name']
-                if pname and pname.lower() == target_name:
-                    return True
-                pexe = proc.info['exe']
+                if pname:
+                    if pname.lower() == target_name:
+                        return True
+                    continue
+                pexe = proc.exe()
                 if pexe and os.path.basename(pexe).lower() == target_name:
                     return True
-            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
                 continue
     except Exception as e:
         log(f"[エラー] プロセス一覧の取得中にエラーが発生しました: {e}")

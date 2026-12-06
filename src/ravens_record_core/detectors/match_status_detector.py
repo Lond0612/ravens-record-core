@@ -128,12 +128,13 @@ def find_target_window(exe_name: Optional[str] = None):
     """指定した実行ファイル名を持つプロセスのメインウィンドウhwndを返す"""
     exe_name = exe_name or paths.trigger_exe()
     candidates = []
+    names: dict = {}  # この列挙の間の pid → プロセス名（同じプロセスの名前を何度も取得しない）
 
     def enum_handler(hwnd, _):
         if not win32gui.IsWindowVisible(hwnd):
             return
         # プロセス名で判定（名前を取得できないときは、ウィンドウのタイトルで判定する。gamewindow を参照）
-        if not gamewindow.is_game_window(hwnd, exe_name):
+        if not gamewindow.is_game_window(hwnd, exe_name, names):
             return
         left, top, right, bottom = win32gui.GetWindowRect(hwnd)
         if max(0, right - left) * max(0, bottom - top) <= 0:
@@ -231,11 +232,23 @@ def _match_status(raw_text: str) -> Optional[str]:
     return None
 
 
+# 前処理した画像（白地に黒い文字）で、文字の候補（黒）がこの割合より少なければ、文字は無いとみなして Tesseract を呼ばない
+# （ロビーで放置している間など、帯の無い暗い範囲で、1 秒ごとに Tesseract（jpn+kor+eng）を起動しないため。mode_detector と同じ考え方）。
+# 見本（ac6-app/tests/fixtures/ocr/status の 674 枚）では、帯が出ているときは 0.0023〜0.0195。これより少ない見本は形の照合で読めていて、
+# Tesseract では読めていなかった
+STATUS_TEXT_MIN_RATIO = 0.002
+
+
+def _text_ratio(processed: np.ndarray) -> float:
+    """前処理した画像（白地に黒い文字）のうち、文字の候補（黒）の割合"""
+    return float((processed < 128).mean()) if processed.size else 0.0
+
+
 def detect_status(img_bgr: np.ndarray) -> StatusResult:
     """ROI画像からマッチング状態を判定する。
 
     先に、文の形をテンプレートと照らし合わせる（ocr_shapes。Tesseract の言語データが無くても読める）。
-    読めなかったときだけ、Tesseract で読む。
+    読めなかったときだけ、Tesseract で読む（文字がほぼ無い範囲では読まない。STATUS_TEXT_MIN_RATIO）。
     """
     global _ocr_langs
     shape = ocr_shapes.read("status", img_bgr)
@@ -244,6 +257,8 @@ def detect_status(img_bgr: np.ndarray) -> StatusResult:
     if _ocr_langs is None:
         _ocr_langs = _pick_ocr_langs()
     processed = _preprocess_for_ocr(img_bgr)
+    if _text_ratio(processed) < STATUS_TEXT_MIN_RATIO:
+        return StatusResult(status=None, raw_text="")  # 文字が無い（読んでも何も出ない）
     config = "--psm 7"
     tesseract_setup.ensure()
     raw_text = pytesseract.image_to_string(processed, lang=_ocr_langs, config=config).strip()
@@ -331,28 +346,39 @@ def _note_read(roi_img: np.ndarray, result: StatusResult) -> None:
         _keep_strip(roi_img, raw)
 
 
-def detect_current_match_status(target_exe: Optional[str] = None, monitor_index: int = 1, save_debug: bool = False) -> StatusResult:
-    """AC6ウィンドウの中身を直接キャプチャしてマッチング状態を判定する"""
+def capture_game_window(target_exe: Optional[str] = None) -> tuple[Optional[int], Optional[np.ndarray]]:
+    """(ゲームのウィンドウ, クライアント領域の画像)。ウィンドウが無ければ (None, None)、最小化中・撮れなければ画像が None
+    （mode_detector.capture_game_window と同じ）"""
     target_exe = target_exe or paths.trigger_exe()
     hwnd = find_target_window(target_exe)
+    if hwnd is None:
+        _debug_log(f"ウィンドウ未検出: プロセス '{target_exe}' が見つかりません")
+        return None, None
+    _debug_log(f"ウィンドウ検出: hwnd={hwnd}, title='{win32gui.GetWindowText(hwnd)}'")
+    if win32gui.IsIconic(hwnd):
+        return hwnd, None
+    # 手前なら画面から直接（DXGI）、裏なら PrintWindow で撮る（screencap.grab_client。PrintWindow だけだと古い画面が返り続けることがある）
+    window_img = screencap.grab_client(hwnd)
+    if window_img is None:
+        _debug_log("PrintWindowによるキャプチャに失敗")
+    return hwnd, window_img
+
+
+def detect_current_match_status(target_exe: Optional[str] = None, monitor_index: int = 1, save_debug: bool = False,
+                                shot: Optional[tuple] = None) -> StatusResult:
+    """AC6ウィンドウの中身を直接キャプチャしてマッチング状態を判定する。
+    shot: capture_game_window（mode_detector の同名の関数でもよい）で撮ったもの（渡されたら、撮り直さずに使う）"""
+    target_exe = target_exe or paths.trigger_exe()
+    hwnd, window_img = shot if shot is not None else capture_game_window(target_exe)
     roi_img = None
     source = "unknown"
 
-    if hwnd is not None:
-        _debug_log(f"ウィンドウ検出: hwnd={hwnd}, title='{win32gui.GetWindowText(hwnd)}'")
-        if not win32gui.IsIconic(hwnd):
-            # 手前なら画面から直接（DXGI）、裏なら PrintWindow で撮る（screencap.grab_client。PrintWindow だけだと古い画面が返り続けることがある）
-            window_img = screencap.grab_client(hwnd)
-            if window_img is not None:
-                # 16:9 以外の画面で付く黒い帯・横長のモニターの左右を除く（右上の表示が読み取りの範囲から外れるため。screencap.menu_area）
-                window_img, trimmed = screencap.menu_area(window_img)
-                _health["last_frame"] = {"width": int(window_img.shape[1]), "height": int(window_img.shape[0]), "bars_trimmed": trimmed}
-                roi_img = _crop_roi_percent(window_img, STATUS_ROI_PERCENT)
-                source = "ac6_window_printwindow"
-            else:
-                _debug_log("PrintWindowによるキャプチャに失敗")
-    else:
-        _debug_log(f"ウィンドウ未検出: プロセス '{target_exe}' が見つかりません")
+    if window_img is not None:
+        # 16:9 以外の画面で付く黒い帯・横長のモニターの左右を除く（右上の表示が読み取りの範囲から外れるため。screencap.menu_area）
+        window_img, trimmed = screencap.menu_area(window_img)
+        _health["last_frame"] = {"width": int(window_img.shape[1]), "height": int(window_img.shape[0]), "bars_trimmed": trimmed}
+        roi_img = _crop_roi_percent(window_img, STATUS_ROI_PERCENT)
+        source = "ac6_window_printwindow"
 
     if roi_img is None:
         if not screencap.monitor_fallback_allowed(hwnd):

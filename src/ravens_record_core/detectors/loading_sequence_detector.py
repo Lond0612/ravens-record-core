@@ -104,12 +104,13 @@ def find_target_window(exe_name: Optional[str] = None):
     """指定した実行ファイル名を持つプロセスのメインウィンドウhwndを返す"""
     exe_name = exe_name or paths.trigger_exe()
     candidates = []
+    names: dict = {}  # この列挙の間の pid → プロセス名（同じプロセスの名前を何度も取得しない）
 
     def enum_handler(hwnd, _):
         if not win32gui.IsWindowVisible(hwnd):
             return
         # プロセス名で判定（名前を取得できないときは、ウィンドウのタイトルで判定する。gamewindow を参照）
-        if not gamewindow.is_game_window(hwnd, exe_name):
+        if not gamewindow.is_game_window(hwnd, exe_name, names):
             return
         left, top, right, bottom = win32gui.GetWindowRect(hwnd)
         if max(0, right - left) * max(0, bottom - top) <= 0:

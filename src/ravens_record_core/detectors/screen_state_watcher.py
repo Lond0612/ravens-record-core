@@ -41,11 +41,16 @@ class MatchStartEvent:
 
 
 class ScreenStateWatcher:
+    """capture_fn を渡すと、1 回の読み取りで画面を 1 回だけ撮り（capture_fn()）、その結果を mode_fn(shot)・status_fn(shot) の両方に渡す
+    （モードとマッチング状態で、ゲームの画面を 2 回撮らないため）。渡さなければ、今までどおり mode_fn()・status_fn() を引数なしで呼ぶ"""
+
     def __init__(self, mode_fn: Callable, status_fn: Callable,
                  clock: Callable[[], float] = time.monotonic,
-                 interval: float = POLL_INTERVAL_SEC):
+                 interval: float = POLL_INTERVAL_SEC,
+                 capture_fn: Optional[Callable] = None):
         self._mode_fn = mode_fn
         self._status_fn = status_fn
+        self._capture_fn = capture_fn
         self._clock = clock
         self._interval = interval
         self._lock = threading.Lock()
@@ -102,9 +107,15 @@ class ScreenStateWatcher:
     # --- 読み取り 1 回分（テストでは、スレッドを使わずに直接呼ぶ） --------
 
     def tick(self) -> None:
-        mode = self._mode_fn()
-        self.note_mode(getattr(mode, "mode", None))
-        status = self._status_fn()
+        if self._capture_fn is not None:
+            shot = self._capture_fn()
+            mode = self._mode_fn(shot)
+            self.note_mode(getattr(mode, "mode", None))
+            status = self._status_fn(shot)
+        else:
+            mode = self._mode_fn()
+            self.note_mode(getattr(mode, "mode", None))
+            status = self._status_fn()
         self._note_status(getattr(status, "status", None), getattr(status, "raw_text", "") or "")
 
     def note_mode(self, mode: Optional[str]) -> None:

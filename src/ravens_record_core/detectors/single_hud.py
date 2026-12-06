@@ -74,6 +74,27 @@ def _bar_hsv(f: np.ndarray, x0: int, x1: int, y: int) -> np.ndarray:
     return cv2.cvtColor(row[np.newaxis, :, :], cv2.COLOR_BGR2HSV)[0]
 
 
+class _BarRows:
+    """片側の上のバー（x0〜x1）の、行ごとの HSV（_bar_hsv）を 1 回だけ計算して、衝撃値・赤・水色の読み取りで使い回す"""
+
+    def __init__(self, f: np.ndarray, x0: int, x1: int):
+        self.f, self.x0, self.x1 = f, x0, x1
+        self._memo: dict[int, np.ndarray] = {}
+
+    def __call__(self, y: int) -> np.ndarray:
+        hsv = self._memo.get(y)
+        if hsv is None:
+            hsv = self._memo[y] = _bar_hsv(self.f, self.x0, self.x1, y)
+        return hsv
+
+
+def _upper_rows(f: np.ndarray, side: str, rows: Optional[_BarRows]) -> _BarRows:
+    if rows is None:
+        x0, x1 = team_hud.TA_BAR_X[side]
+        rows = _BarRows(f, x0, x1)
+    return rows
+
+
 def _blue_ratio(hsv: np.ndarray) -> float:
     """上のバーのうち、水色（TA・PA のときの色。team_hud の TA の色と同じ）の割合"""
     uh, us, uv = hsv[:, 0], hsv[:, 1], hsv[:, 2]
@@ -82,16 +103,16 @@ def _blue_ratio(hsv: np.ndarray) -> float:
                   & (uv >= team_hud.TA_VAL_MIN)).mean())
 
 
-def _read_blue(f: np.ndarray, side: str, ap_y: int) -> float:
+def _read_blue(f: np.ndarray, side: str, ap_y: int, rows: Optional[_BarRows] = None) -> float:
     """衝撃値のバーが水色の割合（0〜1）。TA（AP が空）・PA（パルスアーマー。AP は残る）のとき、衝撃値の代わりに水色になり、
     満タンから中央へ縮んで消える。どちらかは、AP と合わせて single_flow が決める"""
-    x0, x1 = team_hud.TA_BAR_X[side]
+    rows = _upper_rows(f, side, rows)
     h = f.shape[0]
     best = 0.0
     for dy in IMP_SEARCH_DY:
         uy = ap_y - IMP_OFFSET_Y + dy
         if 0 <= uy and uy + team_hud.TA_BAR_H <= h:
-            best = max(best, _blue_ratio(_bar_hsv(f, x0, x1, uy)))
+            best = max(best, _blue_ratio(rows(uy)))
     return round(best, 2)
 
 
@@ -104,12 +125,17 @@ def _is_ta_bar(hsv: np.ndarray) -> bool:
     return ratio >= team_hud.TA_UPPER_RATIO
 
 
-def _has_frame_at(gray: np.ndarray, x0: int, x1: int, ix0: int, ix1: int, y: int) -> bool:
-    """AP が空（白が無い）のとき、行 y にバーの枠（暗い中身の周囲に明るい縁）が見えているか"""
-    h, w = gray.shape
+def _has_frame_at(f: np.ndarray, x0: int, x1: int, ix0: int, ix1: int, y: int) -> bool:
+    """AP が空（白が無い）のとき、行 y にバーの枠（暗い中身の周囲に明るい縁）が見えているか。
+    グレーにするのは、バーの周り（上下・左右 2px）だけ（画面全体をグレーにしない）"""
+    h, w = f.shape[:2]
     bar_h = team_hud.TA_BAR_H
     if y < 2 or y + bar_h + 2 > h or x0 < 2 or x1 + 2 > w:
         return False
+    # 切り出した範囲の座標にそろえる（行 y - 2・列 x0 - 2 が 0）
+    gray = cv2.cvtColor(np.ascontiguousarray(f[y - 2:y + bar_h + 2, x0 - 2:x1 + 2, :3]), cv2.COLOR_BGR2GRAY)
+    oy, ox = y - 2, x0 - 2
+    y, x0, x1, ix0, ix1 = y - oy, x0 - ox, x1 - ox, ix0 - ox, ix1 - ox
     inner = gray[y:y + bar_h, ix0:ix1]
     inner_med = float(np.median(inner))
     if inner_med >= AP_EMPTY_INNER_MAX:
@@ -129,7 +155,7 @@ def _has_frame_at(gray: np.ndarray, x0: int, x1: int, ix0: int, ix1: int, y: int
     return int((left_edge >= thresh).sum()) >= 2 and int((right_edge >= thresh).sum()) >= 2
 
 
-def _read_ap(f: np.ndarray, gray: np.ndarray, side: str) -> tuple[Optional[float], Optional[int]]:
+def _read_ap(f: np.ndarray, side: str) -> tuple[Optional[float], Optional[int]]:
     """片側の AP（0〜100、小数 1 桁）と、見つけた AP の行 y。バーが見つからなければ (None, None)"""
     x0, x1 = team_hud.TA_BAR_X[side]
     ix0, ix1 = x0 + BAR_X_MARGIN, x1 - BAR_X_MARGIN
@@ -171,7 +197,7 @@ def _read_ap(f: np.ndarray, gray: np.ndarray, side: str) -> tuple[Optional[float
         return None, None
 
     # どの行にも白が 1 列も無い: AP が 0 か、そもそもバーが無い画面かを見分ける
-    frame_ys = [base_y + dy for dy in AP_SEARCH_DY if _has_frame_at(gray, x0, x1, ix0, ix1, base_y + dy)]
+    frame_ys = [base_y + dy for dy in AP_SEARCH_DY if _has_frame_at(f, x0, x1, ix0, ix1, base_y + dy)]
     if frame_ys:
         return 0.0, frame_ys[len(frame_ys) // 2]
 
@@ -217,29 +243,30 @@ def _red_ratio(hsv: np.ndarray) -> float:
     return float((((h <= RED_HUE_LOW_MAX) | (h >= RED_HUE_HIGH_MIN)) & (sat >= RED_SAT_MIN) & (val >= RED_VAL_MIN)).mean())
 
 
-def _read_red(f: np.ndarray, side: str, ap_y: int) -> tuple[bool, bool]:
+def _read_red(f: np.ndarray, side: str, ap_y: int, rows: Optional[_BarRows] = None) -> tuple[bool, bool]:
     """(衝撃値のバー全体が赤いか, そのとき枠の行まで赤いか)。スタッガー中はバー全体が赤くなるが、後ろの赤い景色が透けているだけの
     こともある（そのときは枠の行まで赤い）。スタッガーかどうかは、赤が続くか・撃破されていないかと合わせて single_flow が決める"""
-    x0, x1 = team_hud.TA_BAR_X[side]
+    rows = _upper_rows(f, side, rows)
     h = f.shape[0]
     best, best_y = 0.0, None
     for dy in IMP_SEARCH_DY:
         uy = ap_y - IMP_OFFSET_Y + dy
         if 0 <= uy and uy + team_hud.TA_BAR_H <= h:
-            r = _red_ratio(_bar_hsv(f, x0, x1, uy))
+            r = _red_ratio(rows(uy))
             if r > best:
                 best, best_y = r, uy
     if best < RED_FULL_RATIO or best_y is None:
         return False, False
     fy = best_y - IMP_FRAME_DY
-    bg = fy >= 0 and _red_ratio(_bar_hsv(f, x0, x1, fy)) >= RED_FULL_RATIO * 0.6
+    bg = fy >= 0 and _red_ratio(rows(fy)) >= RED_FULL_RATIO * 0.6
     return True, bool(bg)
 
 
-def _read_imp(f: np.ndarray, side: str, ap_y: int) -> Optional[float]:
+def _read_imp(f: np.ndarray, side: str, ap_y: int, rows: Optional[_BarRows] = None) -> Optional[float]:
     """片側の衝撃値（0〜100、小数 1 桁）。TA 展開中・後ろの景色が透けて読めないときは None。
     衝撃値はバーの中央から左右へ広がるので、中央を含む黄〜橙の帯の長さを、バーの幅全体で割る（スタッガー中の赤は数えない）"""
     x0, x1 = team_hud.TA_BAR_X[side]
+    rows = _upper_rows(f, side, rows)
     width = x1 - x0
     center_y = ap_y - IMP_OFFSET_Y
     h = f.shape[0]
@@ -253,7 +280,7 @@ def _read_imp(f: np.ndarray, side: str, ap_y: int) -> Optional[float]:
         if uy < 0 or uy + bar_h > h:
             continue
         checked = True
-        hsv = _bar_hsv(f, x0, x1, uy)
+        hsv = rows(uy)
         if _is_ta_bar(hsv):
             return None
         a, b = _center_run(_imp_mask(hsv))
@@ -264,7 +291,7 @@ def _read_imp(f: np.ndarray, side: str, ap_y: int) -> Optional[float]:
         return None
     if best_y is not None and best_y - IMP_FRAME_DY >= 0:
         # 枠の行まで同じ色なら、バーの中身ではなく後ろの景色（爆発の光など）
-        frame = _imp_mask(_bar_hsv(f, x0, x1, best_y - IMP_FRAME_DY))[best_run[0]:best_run[1]]
+        frame = _imp_mask(rows(best_y - IMP_FRAME_DY))[best_run[0]:best_run[1]]
         if frame.size and float(frame.mean()) > IMP_FRAME_COLORED_MAX:
             return None
     return round(best / width * 100.0, 1)
@@ -275,15 +302,15 @@ def read_bars(f: np.ndarray) -> Optional[dict[str, dict[str, Optional[float]]]]:
     f は team_hud.to_1080 でそろえた 1920x1080 の BGR 画面（大きさが違えば None）"""
     if f is None or f.ndim != 3 or f.shape[0] != team_hud.H or f.shape[1] != team_hud.W or f.shape[2] < 3:
         return None
-    gray = cv2.cvtColor(f[:, :, :3], cv2.COLOR_BGR2GRAY)
     out: dict[str, dict[str, Optional[float]]] = {}
     for side in ("own", "opp"):
-        ap, ap_y = _read_ap(f, gray, side)
-        imp = _read_imp(f, side, ap_y) if ap_y is not None else None
-        red, red_bg = _read_red(f, side, ap_y) if ap_y is not None else (False, False)
+        ap, ap_y = _read_ap(f, side)
+        rows = _upper_rows(f, side, None)  # 上のバーの行の HSV は、衝撃値・赤・水色で 1 回だけ計算する
+        imp = _read_imp(f, side, ap_y, rows) if ap_y is not None else None
+        red, red_bg = _read_red(f, side, ap_y, rows) if ap_y is not None else (False, False)
         if red and imp is not None and imp >= RED_IMP_MAX:
             red, red_bg = False, False  # 満タン近くの濃い橙を、赤と取り違えない（スタッガー中は黄〜橙の帯が無い）
-        blue = _read_blue(f, side, ap_y) if ap_y is not None else 0.0
+        blue = _read_blue(f, side, ap_y, rows) if ap_y is not None else 0.0
         out[side] = {"ap": ap, "imp": imp, "red": red, "red_bg": red_bg, "blue": blue}
     return out
 

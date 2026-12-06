@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import weakref
 from typing import Optional
 
 import cv2
@@ -65,23 +66,53 @@ def cut(gray: np.ndarray, mask: np.ndarray, min_height: float = MIN_PART_HEIGHT)
 
 
 def _score(a: np.ndarray, b: np.ndarray) -> float:
-    a = a - a.mean()
-    b = b - b.mean()
-    denom = float(np.sqrt((a * a).sum() * (b * b).sum()))
-    return float((a * b).sum() / denom) if denom > 0 else 0.0
+    """正規化相互相関（-1〜1）。unit_vector どうしの内積と同じ値"""
+    return float(np.dot(unit_vector(a), unit_vector(b)))
+
+
+def unit_vector(a: np.ndarray) -> np.ndarray:
+    """平均を引いて長さ 1 にした 1 次元の float32（内積が正規化相互相関になる）。どの画素も同じ明るさなら 0 のまま（近さ 0）"""
+    v = a.astype(np.float32).ravel()
+    v = v - v.mean()
+    n = float(np.sqrt(np.dot(v, v)))
+    return v / n if n > 0 else v
+
+
+# テンプレートの unit_vector を、テンプレートごとに 1 度だけ計算して覚えておく（id → (配列への弱参照, 結果)）。
+# テンプレートは決まった配列なので、毎回の比較で平均・長さを計算し直さない。配列が消えたら、その分は忘れる
+_unit_cache: dict[int, tuple[weakref.ref, np.ndarray]] = {}
+
+
+def template_unit(sample: np.ndarray) -> np.ndarray:
+    """テンプレート sample の unit_vector（覚えておいたもの）"""
+    key = id(sample)
+    hit = _unit_cache.get(key)
+    if hit is not None and hit[0]() is sample:
+        return hit[1]
+    unit = unit_vector(sample)
+    try:
+        ref = weakref.ref(sample, lambda _r, key=key: _unit_cache.pop(key, None))
+    except TypeError:
+        return unit  # 弱参照を作れない配列は覚えない
+    _unit_cache[key] = (ref, unit)
+    return unit
 
 
 def scores(target: np.ndarray, templates: dict[str, list[np.ndarray]]) -> dict[str, float]:
     """言葉ごとの、いちばん近いテンプレートとの近さ（-1〜1）。縦横の比が近いテンプレートが無い言葉は入らない"""
     out: dict[str, float] = {}
     aspect = target.shape[1] / target.shape[0]
+    resized_units: dict[tuple[int, int], np.ndarray] = {}  # テンプレートの大きさごとに、拡大・縮小した target の unit_vector（同じ大きさは 1 回だけ）
     for label, samples in templates.items():
         for sample in samples:
             sample_aspect = sample.shape[1] / sample.shape[0]
             if abs(aspect - sample_aspect) > sample_aspect * MAX_ASPECT_DIFF:
                 continue
-            resized = cv2.resize(target, (sample.shape[1], sample.shape[0]), interpolation=cv2.INTER_LINEAR)
-            s = _score(resized, sample)
+            size = (sample.shape[1], sample.shape[0])
+            t = resized_units.get(size)
+            if t is None:
+                t = resized_units[size] = unit_vector(cv2.resize(target, size, interpolation=cv2.INTER_LINEAR))
+            s = float(np.dot(t, template_unit(sample)))
             if s > out.get(label, -1.0):
                 out[label] = s
     return out

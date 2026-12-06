@@ -26,6 +26,7 @@ import win32gui
 import win32ui
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
+_shell32 = None  # _fullscreen_app_running で初めて使うときに読み込み、あとは使い回す
 
 
 def enable_dpi_awareness() -> None:
@@ -70,9 +71,12 @@ class WindowState:
 
 def _fullscreen_app_running() -> bool:
     """Windows が「全画面の Direct3D のアプリが動いている」とみなしているか（排他フルスクリーンの目安）"""
+    global _shell32
     try:
+        if _shell32 is None:
+            _shell32 = ctypes.WinDLL("shell32")
         state = c_uint(0)
-        if ctypes.WinDLL("shell32").SHQueryUserNotificationState(byref(state)) == 0:
+        if _shell32.SHQueryUserNotificationState(byref(state)) == 0:
             return state.value == 3  # QUNS_RUNNING_D3D_FULL_SCREEN
     except Exception:
         pass  # 分からなければ、下の「全画面ではない」とみなす
@@ -170,10 +174,28 @@ class DxgiError(Exception):
 
 
 def _com(ptr, index: int, *argtypes, restype=c_long):
-    """COM のメソッド（vtable の index 番目）を呼べる関数にする"""
+    """COM のメソッド（vtable の index 番目）を呼べる関数にする（開くときなど、まれに呼ぶもの用）"""
     vtbl = ctypes.cast(ptr, POINTER(POINTER(c_void_p)))[0]
     fn = WINFUNCTYPE(restype, c_void_p, *argtypes)(vtbl[index])
     return lambda *args: fn(ptr, *args)
+
+
+# 撮影のたびに呼ぶ COM のメソッドの型（毎回 WINFUNCTYPE を作らないよう、ここで 1 度だけ作る）。1 つ目の引数は this
+_FN_RELEASE = WINFUNCTYPE(c_uint, c_void_p)                                                  # IUnknown::Release (2)
+_FN_QUERY_INTERFACE = WINFUNCTYPE(c_long, c_void_p, POINTER(_GUID), POINTER(c_void_p))       # IUnknown::QueryInterface (0)
+_FN_ACQUIRE_NEXT_FRAME = WINFUNCTYPE(c_long, c_void_p, c_uint, POINTER(_FRAME_INFO), POINTER(c_void_p))  # IDXGIOutputDuplication (8)
+_FN_RELEASE_FRAME = WINFUNCTYPE(c_long, c_void_p)                                            # IDXGIOutputDuplication (14)
+_FN_TEXTURE_GET_DESC = WINFUNCTYPE(None, c_void_p, POINTER(_TEXTURE2D_DESC))                 # ID3D11Texture2D::GetDesc (10)
+_FN_COPY_SUBRESOURCE_REGION = WINFUNCTYPE(None, c_void_p, c_void_p, c_uint, c_uint, c_uint, c_uint, c_void_p, c_uint,
+                                          POINTER(_BOX))                                     # ID3D11DeviceContext (46)
+_FN_MAP = WINFUNCTYPE(c_long, c_void_p, c_void_p, c_uint, c_uint, c_uint, POINTER(_MAPPED))  # ID3D11DeviceContext (14)
+_FN_UNMAP = WINFUNCTYPE(None, c_void_p, c_void_p, c_uint)                                    # ID3D11DeviceContext (15)
+
+
+def _method(ptr, index: int, proto):
+    """COM のメソッド（vtable の index 番目）を、型 proto の関数として返す（呼ぶときは 1 つ目の引数に ptr を渡す）"""
+    vtbl = ctypes.cast(ptr, POINTER(POINTER(c_void_p)))[0]
+    return proto(vtbl[index])
 
 
 def _ok(hr: int, what: str) -> None:
@@ -184,7 +206,7 @@ def _ok(hr: int, what: str) -> None:
 def _release(ptr) -> None:
     if ptr:
         try:
-            _com(ptr, 2, restype=c_uint)()
+            _method(ptr, 2, _FN_RELEASE)(ptr)
         except Exception:
             pass  # 解放の失敗は、後始末の途中なので無視する
 
@@ -202,7 +224,20 @@ class DesktopDuplication:
         self._last: Optional[np.ndarray] = None
         self._last_rect = None
         self.reopened = 0
+        self._bind_none()
         self._open()
+
+    def _bind_none(self) -> None:
+        # 撮影のたびに呼ぶメソッド（_open で dupl・context から取り出して覚える。close で忘れる）
+        self._acquire_next_frame = self._release_frame = None
+        self._copy_subresource_region = self._map = self._unmap = None
+
+    def _bind(self) -> None:
+        self._acquire_next_frame = _method(self.dupl, 8, _FN_ACQUIRE_NEXT_FRAME)
+        self._release_frame = _method(self.dupl, 14, _FN_RELEASE_FRAME)
+        self._copy_subresource_region = _method(self.context, 46, _FN_COPY_SUBRESOURCE_REGION)
+        self._map = _method(self.context, 14, _FN_MAP)
+        self._unmap = _method(self.context, 15, _FN_UNMAP)
 
     def _open(self) -> None:
         dxgi = ctypes.WinDLL("dxgi")
@@ -256,6 +291,7 @@ class DesktopDuplication:
                 dupl = c_void_p()
                 _ok(_com(output1, 22, c_void_p, POINTER(c_void_p))(device, byref(dupl)), "DuplicateOutput")
                 self.dupl = dupl
+                self._bind()
             finally:
                 _release(output1)
         finally:
@@ -264,6 +300,7 @@ class DesktopDuplication:
             _release(factory)
 
     def close(self) -> None:
+        self._bind_none()
         for name in ("staging", "dupl", "context", "device"):
             _release(getattr(self, name))
             setattr(self, name, None)
@@ -292,7 +329,7 @@ class DesktopDuplication:
 
         info = _FRAME_INFO()
         resource = c_void_p()
-        hr = _com(self.dupl, 8, c_uint, POINTER(_FRAME_INFO), POINTER(c_void_p))(timeout_ms, byref(info), byref(resource))
+        hr = self._acquire_next_frame(self.dupl, timeout_ms, byref(info), byref(resource))
         code = hr & 0xFFFFFFFF
         if code == DXGI_ERROR_WAIT_TIMEOUT:
             return self._last  # 前回から表示が変わっていない
@@ -307,39 +344,37 @@ class DesktopDuplication:
         if info.LastPresentTime == 0:
             # マウスの動きだけ（画面の中身は更新されていない。作った直後は真っ黒のこともある）。前回の画像のまま
             _release(resource)
-            _com(self.dupl, 14)()  # ReleaseFrame
+            self._release_frame(self.dupl)
             return self._last
         try:
             tex = c_void_p()
-            _ok(_com(resource, 0, POINTER(_GUID), POINTER(c_void_p))(byref(IID_ID3D11Texture2D), byref(tex)),
+            _ok(_method(resource, 0, _FN_QUERY_INTERFACE)(resource, byref(IID_ID3D11Texture2D), byref(tex)),
                 "QueryInterface(ID3D11Texture2D)")
             try:
                 desc = _TEXTURE2D_DESC()
-                _com(tex, 10, POINTER(_TEXTURE2D_DESC), restype=None)(byref(desc))
+                _method(tex, 10, _FN_TEXTURE_GET_DESC)(tex, byref(desc))
                 if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM:
                     raise DxgiError(f"画面の形式 {desc.Format} の読み取り", 0x80004001)
                 w, h = right - left, bottom - top
                 self._ensure_staging(desc.Format, w, h)
                 box = _BOX(left, top, 0, right, bottom, 1)
                 # CopySubresourceRegion(dst, 0, 0, 0, 0, src, 0, box)
-                _com(self.context, 46, c_void_p, c_uint, c_uint, c_uint, c_uint, c_void_p, c_uint, POINTER(_BOX),
-                     restype=None)(self.staging, 0, 0, 0, 0, tex, 0, byref(box))
+                self._copy_subresource_region(self.context, self.staging, 0, 0, 0, 0, tex, 0, byref(box))
             finally:
                 _release(tex)
         finally:
             _release(resource)
-            _com(self.dupl, 14)()  # ReleaseFrame
+            self._release_frame(self.dupl)
 
         mapped = _MAPPED()
-        _ok(_com(self.context, 14, c_void_p, c_uint, c_uint, c_uint, POINTER(_MAPPED))(self.staging, 0, 1, 0, byref(mapped)),
-            "Map")
+        _ok(self._map(self.context, self.staging, 0, 1, 0, byref(mapped)), "Map")
         try:
             w, h = self.staging_size
             buf = (ctypes.c_ubyte * (mapped.RowPitch * h)).from_address(mapped.pData)
             arr = np.frombuffer(buf, dtype=np.uint8).reshape(h, mapped.RowPitch // 4, 4)[:, :w, :3]
             self._last = np.ascontiguousarray(arr)
         finally:
-            _com(self.context, 15, c_void_p, c_uint, restype=None)(self.staging, 0)  # Unmap
+            self._unmap(self.context, self.staging, 0)
         return self._last
 
 

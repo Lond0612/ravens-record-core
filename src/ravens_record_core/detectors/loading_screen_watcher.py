@@ -69,9 +69,10 @@ def find_game_window(exe_name: str):
     import win32gui
 
     found = []
+    names: dict = {}  # この列挙の間の pid → プロセス名（同じプロセスの名前を何度も取得しない）
 
     def handler(hwnd, _):
-        if not win32gui.IsWindowVisible(hwnd) or not gamewindow.is_game_window(hwnd, exe_name):
+        if not win32gui.IsWindowVisible(hwnd) or not gamewindow.is_game_window(hwnd, exe_name, names):
             return
         l, t, r, b = win32gui.GetWindowRect(hwnd)
         area = max(0, r - l) * max(0, b - t)

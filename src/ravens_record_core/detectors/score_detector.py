@@ -133,6 +133,7 @@ def find_target_window(exe_name: str):
     複数ウィンドウが該当する場合は、タイトルがあり最も面積が大きいものをメインウィンドウとみなす。
     """
     candidates = []
+    names: dict = {}  # この列挙の間の pid → プロセス名（同じプロセスの名前を何度も取得しない）
 
     def enum_handler(hwnd, _):
         if not win32gui.IsWindowVisible(hwnd):
@@ -140,7 +141,7 @@ def find_target_window(exe_name: str):
         if not win32gui.GetWindowText(hwnd):
             return
         # プロセス名で判定（名前を取得できないときは、ウィンドウのタイトルで判定する。gamewindow を参照）
-        if not gamewindow.is_game_window(hwnd, exe_name):
+        if not gamewindow.is_game_window(hwnd, exe_name, names):
             return
         left, top, right, bottom = win32gui.GetWindowRect(hwnd)
         area = max(0, right - left) * max(0, bottom - top)
@@ -151,6 +152,36 @@ def find_target_window(exe_name: str):
         return None
     candidates.sort(key=lambda c: c[0], reverse=True)
     return candidates[0][1]
+
+
+# 見つけたウィンドウを、この秒数は探し直さずに使う（ウィンドウが閉じた・隠れたときは、すぐに探し直す）。
+# 位置・大きさは、毎ループ get_client_region_on_screen で読み直すため、探し直さなくても移動・リサイズに追従する
+WINDOW_RESEARCH_SEC = 5.0
+
+
+class TargetWindowCache:
+    """対象ウィンドウの hwnd を覚えておき、毎ループ全ウィンドウを列挙しないようにする（0.2 秒ごとの EnumWindows・プロセス名の取得を省く）。
+    覚えた hwnd がまだあり（IsWindow）表示中（IsWindowVisible）なら、WINDOW_RESEARCH_SEC 秒ごとにだけ find_target_window で探し直す。
+    見つからない間は、毎回探す（ゲームの起動・再起動にすぐ気づくため）"""
+
+    def __init__(self, exe_name: str, research_sec: float = WINDOW_RESEARCH_SEC):
+        self.exe_name = exe_name
+        self.research_sec = research_sec
+        self._hwnd = None
+        self._found_at = 0.0
+
+    def _alive(self, hwnd) -> bool:
+        try:
+            return bool(win32gui.IsWindow(hwnd)) and bool(win32gui.IsWindowVisible(hwnd))
+        except Exception:
+            return False  # 閉じた直後などで失敗する（探し直す）
+
+    def get(self, now: float):
+        if self._hwnd is not None and now - self._found_at < self.research_sec and self._alive(self._hwnd):
+            return self._hwnd
+        self._hwnd = find_target_window(self.exe_name)
+        self._found_at = now
+        return self._hwnd
 
 
 def get_client_region_on_screen(hwnd):
@@ -543,6 +574,7 @@ def main(argv: list[str] | None = None) -> None:
     last_window_warning = 0.0
     last_log_time = 0.0
 
+    target_window = TargetWindowCache(target_exe)
     window_time = WindowTimeTracker(window_time_path(args.output) if args.output else None)
     # 試合の流れ（左右の欄の AP・衝撃値と残り時間。v2.4.3〜）。スコアの判定とは別に、FLOW_INTERVAL_SEC ごとに読む
     flow = SingleFlowRecorder()
@@ -556,9 +588,9 @@ def main(argv: list[str] | None = None) -> None:
             while True:
                 loop_start = time.monotonic()
 
-                # 毎ループ、対象ウィンドウを探し直す（ウィンドウの移動・リサイズ・
-                # 再起動に追従するため。1秒未満の間隔なのでコストは軽微）。
-                hwnd = find_target_window(target_exe)
+                # 対象ウィンドウ（覚えた hwnd が閉じた・隠れたときと、WINDOW_RESEARCH_SEC 秒ごとに探し直す。
+                # 移動・リサイズには、毎ループのクライアント領域の読み直しで追従する。TargetWindowCache を参照）
+                hwnd = target_window.get(loop_start)
 
                 window_time.add(loop_start, minimized=hwnd is not None and bool(win32gui.IsIconic(hwnd)))
 

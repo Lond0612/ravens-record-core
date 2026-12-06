@@ -28,6 +28,16 @@ def process_name(pid: int) -> Optional[str]:
         return None
 
 
+def cached_process_name(pid: int, names: Optional[dict[int, Optional[str]]]) -> Optional[str]:
+    """process_name を、names（ウィンドウを 1 回列挙する間だけ使う pid → 名前）に覚えて返す。
+    1 つのプロセスが多くのウィンドウを持つ（ブラウザなど）とき、同じプロセスを何度も開かないため。names が None なら毎回取得する"""
+    if names is None:
+        return process_name(pid)
+    if pid not in names:
+        names[pid] = process_name(pid)
+    return names[pid]
+
+
 def _window_pid(hwnd) -> Optional[int]:
     try:
         return win32process.GetWindowThreadProcessId(hwnd)[1]
@@ -39,12 +49,12 @@ def _is_game_title(title: str) -> bool:
     return (title or "").strip().upper().startswith(GAME_TITLE_PREFIX)
 
 
-def is_game_window(hwnd, exe_name: str) -> bool:
-    """このウィンドウが、ゲーム（exe_name）のものか。"""
+def is_game_window(hwnd, exe_name: str, names: Optional[dict[int, Optional[str]]] = None) -> bool:
+    """このウィンドウが、ゲーム（exe_name）のものか。names: cached_process_name を参照（ウィンドウを列挙する間の名前の控え）"""
     pid = _window_pid(hwnd)
     if pid is None:
         return False
-    name = process_name(pid)
+    name = cached_process_name(pid, names)
     if name is not None:
         return name.lower() == exe_name.lower()
     # プロセス名を取得できないときだけ、ウィンドウのタイトルで判断する
@@ -54,6 +64,7 @@ def is_game_window(hwnd, exe_name: str) -> bool:
 def find_game_window_by_title(exe_name: str) -> Optional[int]:
     """プロセス名では見つからないときの予備: タイトルが「ARMORED CORE」で、プロセス名を取得できない表示中のウィンドウ。"""
     found: list[int] = []
+    names: dict[int, Optional[str]] = {}
 
     def handler(hwnd, _):
         if found or not win32gui.IsWindowVisible(hwnd):
@@ -63,7 +74,7 @@ def find_game_window_by_title(exe_name: str) -> Optional[int]:
         pid = _window_pid(hwnd)
         if pid is None:
             return
-        name = process_name(pid)
+        name = cached_process_name(pid, names)
         if name is None or name.lower() == exe_name.lower():
             found.append(hwnd)
 
