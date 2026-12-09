@@ -5,8 +5,11 @@
 """
 
 import sys
+import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
@@ -74,6 +77,91 @@ class TeamInRankedMatchTests(unittest.TestCase):
     def test_text_reads_far_apart_are_not_trusted(self):
         self.assertFalse(self.monitor._team_confirmed_in_match("TEAM", 0.0))
         self.assertFalse(self.monitor._team_confirmed_in_match("TEAM", monitor_loop.TEAM_CONFIRM_SEC + 1))
+
+
+class _FakeScreen:
+    def __init__(self, context_mode=None):
+        self.context_mode = context_mode
+        self.active = False
+
+    def set_active(self, active: bool) -> None:
+        self.active = active
+
+    def note_mode(self, mode) -> None:
+        if mode in ("SINGLE", "TEAM", "CUSTOM"):
+            self.context_mode = mode
+
+
+class LobbyTransitionModeTests(unittest.TestCase):
+    """ロビー間の遷移で、見出しが一時的に読めない（context_mode 経由）場合でも screen_mode が明示的に切り替わる"""
+
+    def _make_monitor(self, initial_mode: str | None, context_mode: str | None):
+        hooks = Recorder()
+        ctx = monitor_base.MonitorContext(
+            Config(trigger_exe="nonexistent_rrc_test.exe", record_team=True, record_custom=True),
+            hooks=hooks,
+        )
+        mon = monitor_loop.Monitor(ctx)
+        mon.screen = _FakeScreen(context_mode)
+        mon.screen_mode = initial_mode
+        mon.last_header_at = time.monotonic()
+        return mon, hooks
+
+    def test_team_to_single_via_context_switches_mode_and_transitions_immediately(self):
+        mon, hooks = self._make_monitor(initial_mode="team", context_mode="TEAM")
+
+        def leave_team_for_single(_ctx, screen):
+            screen.context_mode = "SINGLE"
+
+        with (
+            patch.object(monitor_loop, "is_process_running", return_value=True),
+            patch.object(monitor_loop, "detect_current_screen_mode", return_value=SimpleNamespace(mode=None, raw_text="")),
+            patch.object(monitor_loop, "run_team_lobby", side_effect=leave_team_for_single),
+            patch.object(mon, "_on_ranked_lobby") as on_ranked,
+        ):
+            wait1 = mon.step()
+            self.assertEqual(wait1, 0.0)
+            wait2 = mon.step()
+            self.assertEqual(wait2, monitor_loop.CHECK_INTERVAL_SEC)
+            on_ranked.assert_called_once()
+
+        self.assertEqual(mon.screen_mode, "single")
+        self.assertEqual(hooks.modes, ["single"])
+
+    def test_single_to_team_via_context_switches_mode_and_transitions_immediately(self):
+        mon, hooks = self._make_monitor(initial_mode="single", context_mode="SINGLE")
+
+        def leave_single_for_team(_mode_result):
+            mon.screen.context_mode = "TEAM"
+
+        with (
+            patch.object(monitor_loop, "is_process_running", return_value=True),
+            patch.object(monitor_loop, "detect_current_screen_mode", return_value=SimpleNamespace(mode=None, raw_text="")),
+            patch.object(mon, "_on_ranked_lobby", side_effect=leave_single_for_team),
+            patch.object(monitor_loop, "run_team_lobby") as on_team,
+        ):
+            wait1 = mon.step()
+            self.assertEqual(wait1, 0.0)
+            wait2 = mon.step()
+            self.assertEqual(wait2, monitor_loop.CHECK_INTERVAL_SEC)
+            on_team.assert_called_once()
+
+        self.assertEqual(mon.screen_mode, "team")
+        self.assertEqual(hooks.modes, ["team"])
+
+    def test_custom_room_via_context_hides_mode(self):
+        mon, hooks = self._make_monitor(initial_mode="team", context_mode="CUSTOM")
+
+        with (
+            patch.object(monitor_loop, "is_process_running", return_value=True),
+            patch.object(monitor_loop, "detect_current_screen_mode", return_value=SimpleNamespace(mode=None, raw_text="")),
+            patch.object(monitor_loop, "run_custom_match_room") as on_custom,
+        ):
+            mon.step()
+            on_custom.assert_called_once()
+
+        self.assertIsNone(mon.screen_mode)
+        self.assertEqual(hooks.modes, [None])
 
 
 if __name__ == "__main__":

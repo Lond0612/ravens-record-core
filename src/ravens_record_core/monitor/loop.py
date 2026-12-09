@@ -147,7 +147,11 @@ class Monitor:
         self._update_screen_mode(now, current_mode, idle)
 
         if ranked_lobby:
+            self._set_screen_mode("single")
             self._on_ranked_lobby(mode_result)
+            self.last_header_at = time.monotonic()
+            if self.detector_process is None and not self._match_in_progress() and self.screen.context_mode in ("TEAM", "CUSTOM"):
+                return 0.0  # ロビー待機中に TEAM / CUSTOM へ移った。待たずに次の周で切り替える
         elif team_lobby and ctx.config.record_team:
             self._set_screen_mode("team")
             # チーム戦のロビー（v1.8〜）。ランクマッチ（SINGLE）の記録とは別の流れで記録する（monitor/team.py）
@@ -157,6 +161,8 @@ class Monitor:
             # 対戦の種類をどちらでもない（オーバーレイを隠す）にしてしまう
             self.last_header_at = time.monotonic()
             ctx.set_status("ac6_detected", "AC6を検出しました。ロビー画面を待機中です", "status.ac6Detected")
+            if self.screen.context_mode in ("SINGLE", "CUSTOM"):
+                return 0.0  # ロビー待機中に SINGLE / CUSTOM へ移った。待たずに次の周で切り替える
         elif current_mode == "TEAM":
             if self._match_in_progress():
                 if not self._team_confirmed_in_match(mode_result.raw_text, now):
@@ -172,12 +178,17 @@ class Monitor:
                 log("[モード判定] TEAM戦を判定したため、ScoreDetector を停止します。")
             self.team_read_in_match_at = None
             self.stop_score_detector()
+            self._set_screen_mode("team" if ctx.config.record_team else None)
             if not ctx.config.record_team:
                 ctx.set_status("ac6_detected", "TEAM戦のため記録対象外です", "status.teamNotRecorded")
-        elif custom_room and ctx.config.record_custom:
-            # カスタムマッチのルーム画面。ランクマッチの記録とは別の流れで記録する（ランクマッチの試合の途中なら、何もしない）
-            run_custom_match_room(ctx, self.screen)
-            ctx.set_status("ac6_detected", "AC6を検出しました。ロビー画面を待機中です", "status.ac6Detected")
+        elif custom_room:
+            self._set_screen_mode(None)
+            if ctx.config.record_custom:
+                # カスタムマッチのルーム画面。ランクマッチの記録とは別の流れで記録する（ランクマッチの試合の途中なら、何もしない）
+                run_custom_match_room(ctx, self.screen)
+                ctx.set_status("ac6_detected", "AC6を検出しました。ロビー画面を待機中です", "status.ac6Detected")
+                if self.screen.context_mode in ("SINGLE", "TEAM"):
+                    return 0.0  # ルーム待機中に SINGLE / TEAM へ移った。待たずに次の周で切り替える
         elif self._on_unknown_screen():
             return 0.0  # 待たずに、すぐ対戦開始の待機に入る（次の周で、最後に読めた見出しから判断する）
 
@@ -318,6 +329,7 @@ class Monitor:
 
     def _record_ranked_match(self) -> None:
         """対戦の開始を検出したあと: 対戦前レート → ロード → マップ判定 → スコアの監視の開始"""
+        self._set_screen_mode("single")
         ctx = self.ctx
         # ロード画面の監視プロセスを、すぐに起動する（下のレート取得の間も、画面を見張るため）
         watcher = start_loading_watcher(ctx)
