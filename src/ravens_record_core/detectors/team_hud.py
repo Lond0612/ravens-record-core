@@ -12,6 +12,8 @@
     ロックされていない機体は目盛りが出ない。光っていないマスは、背景より暗い）
   - 左右の欄の、番号ごとの 2 本のバー（TA = ターミナルアーマー。展開中は、上の衝撃値のバーが水色がかった白になり、
     下の AP のバーが空になる。水色のバーは満タンから 5 秒かけて半分ほどまで減って消える）
+  - 左右の欄の、番号の外側の黄色い「!」マーク（プライオリティ・ターゲット。試合全体で最大 1 機のみ表示され、
+    撃破中や同点時など誰もプライオリティでない間は消える）
 読まないもの: プレイヤー名、誰が撃破したか（ゲームは出さない）。
 
 テンプレートは scripts/make_team_hud_templates.py でチーム戦の録画から作る（ocr/team_hud_templates.py。ゲームの画面から作るため同梱しない）。
@@ -75,6 +77,16 @@ TA_UPPER_RATIO = 0.45       # 上のバーに TA の色が占める割合の下�
 TA_AP_WHITE_SAT_MAX = 60    # AP の白とみなす彩度の上限・明度の下限
 TA_AP_WHITE_VAL_MIN = 200
 TA_AP_WHITE_RATIO_MAX = 0.05  # AP のバーが空とみなす白の割合の上限
+# プライオリティ・ターゲットの黄色い「!」マーク: 左右の欄の番号の外側（own は左、opp は右）
+# 1920x1080 で実測（opp 1 番の「!」は x=1806..1807・y=316..327、own は中央 x=960 で左右対称の x=113..114）
+PRIORITY_X = {"own": (104, 122), "opp": (1798, 1816)}
+PRIORITY_DY = (-2, 16)          # TARGET_SLOT_Y からの縦の範囲（18px。縦 12px の「!」の上下に余裕を持たせる）
+PRIORITY_HUE = (18, 34)         # 黄色い「!」の色相（OpenCV の HSV。H は 0〜179）
+PRIORITY_SAT_MIN = 130
+PRIORITY_VAL_MIN = 150
+PRIORITY_PX_MIN = 8             # 「!」とみなす黄色い画素数の下限（1920x1080 で約 20px）
+PRIORITY_RATIO_MAX = 0.35       # 爆発・砂塵などで枠全体が黄色い画面を除外する上限
+PRIORITY_COL_MIN = 5            # 縦棒（「!」）として、1 列に並ぶ黄色い画素数の下限
 
 MIN_DIGIT = 0.55       # 数字のテンプレートとの近さ。これ未満の枠は、数字の無い枠（欄の端）とみなす
 MIN_TIMER = 0.5
@@ -334,6 +346,44 @@ def read_ta(f: np.ndarray) -> Optional[dict[str, list[bool]]]:
             flags.append(upper_ok and ap_empty)
         out[side] = flags
     return out
+
+
+# ---------------------------------------------------------------------------
+# プライオリティ・ターゲット（左右の欄の黄色い「!」マーク）
+# ---------------------------------------------------------------------------
+
+def read_priority(f: np.ndarray) -> Optional[tuple[Optional[str], Optional[int]]]:
+    """左右の欄の黄色い「!」マークから、現在のプライオリティ・ターゲットを読む。
+    戻り値:
+      - ("own" | "opp", 1〜3): 1 機だけ「!」が見えた
+      - (None, None): 6 機すべてに「!」が無い（誰もプライオリティでない）
+      - None: 画面の大きさが違う、または 2 機以上に反応した（ノイズ等で判定不能）
+    f は to_1080 でそろえた画面"""
+    if f is None or f.ndim != 3 or f.shape[0] != H or f.shape[1] != W or f.shape[2] < 3:
+        return None
+    hits: list[tuple[str, int]] = []
+    for side, (x0, x1) in PRIORITY_X.items():
+        for i, y0 in enumerate(TARGET_SLOT_Y[side]):
+            box = f[y0 + PRIORITY_DY[0]:y0 + PRIORITY_DY[1], x0:x1, :3]
+            hsv = cv2.cvtColor(box, cv2.COLOR_BGR2HSV)
+            mask = (
+                (hsv[..., 0] >= PRIORITY_HUE[0]) & (hsv[..., 0] <= PRIORITY_HUE[1])
+                & (hsv[..., 1] >= PRIORITY_SAT_MIN)
+                & (hsv[..., 2] >= PRIORITY_VAL_MIN)
+            )
+            px = int(mask.sum())
+            if px < PRIORITY_PX_MIN or px / mask.size > PRIORITY_RATIO_MAX:
+                continue
+            if int(mask.sum(axis=0).max()) < PRIORITY_COL_MIN:
+                continue
+            if mask[:, 0].any() and mask[:, -1].any():
+                continue
+            hits.append((side, i + 1))
+    if len(hits) == 1:
+        return hits[0]
+    if len(hits) == 0:
+        return (None, None)
+    return None
 
 
 # ---------------------------------------------------------------------------

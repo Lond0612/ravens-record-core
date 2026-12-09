@@ -9,7 +9,7 @@
   ["p", t, 自チームの合計, 相手の合計, 自チームの増え, 自分の SCORE の増え, 相手の増え]
       ポイントの変化。自チームの増え − 自分の増え = 味方（自分以外）の得たポイント。読めなかったところは null
   ["d", t, "a" | "b", 番号]   撃破（撃破された機体。a = ALPHA・b = BETA）
-  ["q", t, "a" | "b", 番号]   プライオリティ・ターゲットが、その機体に移った
+  ["q", t, "a" | "b" | null, 番号 | null]  プライオリティ・ターゲットの変更（null は解除・誰もプライオリティでない状態）
   ["r", t]                    自分が撃破された（MAIN SYSTEM REBOOTING が出た）
   ["u", t]                    自分が再出撃した（REBOOTING が消えた）
   ["t", t, "a" | "b", 番号]   TA（ターミナルアーマー）を展開した
@@ -46,6 +46,7 @@ DEATH_MATCH_SEC = 6.0   # 自分の REBOOTING と、自チームの「撃破」�
 FEED_MEMORY_SEC = 5.0   # 流れる表示の行を、同じ行とみなす時間
 TARGET_FILL_SEC = 2     # 被ターゲット数: 読めなかった秒を、直前の値で埋める上限
 TA_CONFIRM = 2          # TA: 展開・終了とみなす連続の読み取り回数
+PRIORITY_CONFIRM = 2    # プライオリティの「!」マーク: 変化（付与・解除）とみなす連続の読み取り回数
 SIDE_CODE = {"ALPHA": "a", "BETA": "b"}
 
 
@@ -88,6 +89,11 @@ class TeamTimeline:
         self.ta_pending: dict[tuple[str, int], float] = {}
         self.ta_off: dict[tuple[str, int], int] = {}
         self.ta_events: list[tuple[float, str, int]] = []   # (時刻, "own" | "opp", 番号 1〜3)
+        self.priority_hud: tuple[Optional[str], Optional[int]] = (None, None)
+        self.priority_pending: Optional[tuple[Optional[str], Optional[int]]] = None
+        self.priority_pending_t: Optional[float] = None
+        self.priority_pending_n = 0
+        self.priority_hud_events: list[tuple[float, Optional[str], Optional[int]]] = []
         self.rebooting = False
         self.hud_side: Optional[str] = None
         self.emblem_slot: Optional[int] = None
@@ -144,6 +150,10 @@ class TeamTimeline:
         if ta is not None and 0 <= t < self.match_sec:
             self._update_ta(t, ta)
 
+        priority = team_hud.read_priority(f) if remaining is not None and 0 <= t < self.match_sec else None
+        if priority is not None:
+            self._update_priority(t, priority)
+
         en = en_gauge.read_en(f)
         if en is not None and 0 <= t < self.match_sec:
             self.en_reads.setdefault(int(t), []).append(en["en"])
@@ -151,7 +161,7 @@ class TeamTimeline:
         rebooting = team_hud.is_rebooting(f)
         if self.debug is not None:
             self.debug.append({"wall": round(wall, 2), "t": t, "timer": remaining, **reads, "feed": feed, "reboot": rebooting,
-                               "targets": targets, "ta": ta, "en": en["en"] if en is not None else None,
+                               "targets": targets, "ta": ta, "priority": priority, "en": en["en"] if en is not None else None,
                                "emblem": [round(s, 3) for s in emblem_scores] if emblem_scores else None, "side": self.hud_side})
         if rebooting != self.rebooting:
             self.events.append(["r" if rebooting else "u", t])
@@ -195,6 +205,26 @@ class TeamTimeline:
                 else:
                     self.ta_pending.pop(key, None)
 
+    def _update_priority(self, t: float, state: tuple[Optional[str], Optional[int]]) -> None:
+        """左右の欄の黄色い「!」マークの読み取りを反映する。PRIORITY_CONFIRM 回続けて同じ状態になったら変化として記録する"""
+        if state == self.priority_hud:
+            self.priority_pending = None
+            self.priority_pending_t = None
+            self.priority_pending_n = 0
+            return
+        if self.priority_pending == state:
+            self.priority_pending_n += 1
+            if self.priority_pending_n >= PRIORITY_CONFIRM:
+                self.priority_hud = state
+                self.priority_hud_events.append((self.priority_pending_t, state[0], state[1]))
+                self.priority_pending = None
+                self.priority_pending_t = None
+                self.priority_pending_n = 0
+        else:
+            self.priority_pending = state
+            self.priority_pending_t = t
+            self.priority_pending_n = 1
+
     def start_epoch(self) -> Optional[float]:
         """試合の流れの 0 秒目の時刻（time.time() の値）。observe に渡した時刻は time.monotonic() なので、いまの差で直す。
         残り時間を一度も読めていなければ None"""
@@ -221,7 +251,9 @@ class TeamTimeline:
             if final is not None and final > conf.value:
                 self.changes.append((end_t, field, conf.value, final))
                 conf.value = final
-        timeline = self._point_events() + self.events + self._ta_timeline(own_side)
+        non_q = [e for e in self.events if e[0] != "q"]
+        feed_q = [e for e in self.events if e[0] == "q"]
+        timeline = self._point_events() + non_q + self._priority_timeline(own_side, feed_q) + self._ta_timeline(own_side)
         timeline.sort(key=lambda e: (e[1], "pdqrut".index(e[0])))
         summary = self._summary(timeline, own_side)
         targets = self._target_series()
@@ -231,6 +263,35 @@ class TeamTimeline:
         if en is not None:
             summary["en"] = en
         return {"timeline": timeline, "summary": summary}
+
+    def _priority_timeline(self, own_side: Optional[str], feed_q: list[list]) -> list[list]:
+        """流れる表示のプライオリティ更新（feed_q）と、HUD の「!」マークの変化を時刻順に統合する。
+        「!」マークで誰もプライオリティでなくなった瞬間を ["q", t, None, None] として記録し、
+        撃破後の再出撃などで流れる表示が出ずに復帰した場合も補う"""
+        if not self.priority_hud_events:
+            return feed_q
+        own_code = SIDE_CODE.get(own_side) if own_side else None
+        opp_code = ("b" if own_code == "a" else "a") if own_code else None
+        raw: list[tuple[float, int, Optional[str], Optional[int]]] = [
+            (e[1], 0, e[2], e[3]) for e in feed_q
+        ]
+        for t, side, slot in self.priority_hud_events:
+            if side is None:
+                raw.append((t, 1, None, None))
+            elif own_code:
+                raw.append((t, 1, own_code if side == "own" else opp_code, slot))
+        raw.sort(key=lambda x: (x[0], x[1]))
+        out: list[list] = []
+        holder: Optional[tuple[str, int]] = None
+        for t, _, code, slot in raw:
+            if code is None or slot is None:
+                if holder is not None:
+                    out.append(["q", t, None, None])
+                    holder = None
+            elif holder != (code, slot):
+                out.append(["q", t, code, slot])
+                holder = (code, slot)
+        return out
 
     def _ta_timeline(self, own_side: Optional[str]) -> list[list]:
         """控えておいた TA の展開を、陣営コード（a / b）に直して出来事にする。陣営が分からなければ空"""
@@ -307,19 +368,24 @@ class TeamTimeline:
         own_downs = [e[1] for e in downs if own_code and slot is not None and e[2] == own_code and e[3] == slot]
         own_deaths = len(own_downs) + sum(1 for r in reboots if not any(abs(r - d) <= DEATH_MATCH_SEC for d in own_downs))
         priority: dict[str, dict[str, float]] = {}
-        holder: dict[str, tuple[int, float]] = {}
+        holder: Optional[tuple[str, int, float]] = None
         for e in timeline:
             if e[0] != "q":
                 continue
-            side, s, t = e[2], e[3], e[1]
-            if side in holder:
-                prev, since = holder[side]
-                priority.setdefault(side, {}).setdefault(str(prev), 0.0)
-                priority[side][str(prev)] += t - since
-            holder[side] = (s, t)
-        for side, (s, since) in holder.items():
-            priority.setdefault(side, {}).setdefault(str(s), 0.0)
-            priority[side][str(s)] += max(0.0, self.match_sec - since)
+            t, side, s = e[1], e[2], e[3]
+            if holder is not None:
+                prev_side, prev_s, since = holder
+                if prev_side == side and prev_s == s:
+                    continue
+                priority.setdefault(prev_side, {}).setdefault(str(prev_s), 0.0)
+                priority[prev_side][str(prev_s)] += max(0.0, t - since)
+                holder = None
+            if side in ("a", "b") and s is not None:
+                holder = (side, s, t)
+        if holder is not None:
+            prev_side, prev_s, since = holder
+            priority.setdefault(prev_side, {}).setdefault(str(prev_s), 0.0)
+            priority[prev_side][str(prev_s)] += max(0.0, self.match_sec - since)
         priority = {side: {k: round(v) for k, v in m.items()} for side, m in priority.items()}
         return {
             "team_kills": sum(1 for e in downs if own_code and e[2] != own_code) if own_code else None,

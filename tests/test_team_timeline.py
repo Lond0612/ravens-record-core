@@ -35,6 +35,7 @@ def run(steps, emblem_scores=None, own_side="ALPHA", finals=(None, None, None), 
         mock.patch.object(hud, "is_rebooting", side_effect=lambda f: cur.get("reboot", False)),
         mock.patch.object(hud, "read_targets", side_effect=lambda f: cur.get("targets")),
         mock.patch.object(hud, "read_ta", side_effect=lambda f: cur.get("ta")),
+        mock.patch.object(hud, "read_priority", side_effect=lambda f: cur.get("priority")),
         mock.patch.object(team_timeline.en_gauge, "read_en", side_effect=lambda f: cur.get("en")),
         mock.patch.object(hud, "emblem_scores", return_value=emblem_scores or [0.0, 0.0, 0.0]),
         mock.patch.object(team_timeline.match_end, "read_own_side", return_value=own_side),
@@ -51,8 +52,8 @@ def run(steps, emblem_scores=None, own_side="ALPHA", finals=(None, None, None), 
             p.stop()
 
 
-def step(timer, own=0, opp=0, score=0, feed=(), reboot=False, ta=None):
-    return {"timer": timer, "own": own, "opp": opp, "score": score, "feed": list(feed), "reboot": reboot, "ta": ta}
+def step(timer, own=0, opp=0, score=0, feed=(), reboot=False, ta=None, priority=None):
+    return {"timer": timer, "own": own, "opp": opp, "score": score, "feed": list(feed), "reboot": reboot, "ta": ta, "priority": priority}
 
 
 class TimelineTest(unittest.TestCase):
@@ -298,6 +299,84 @@ class LongMatchTest(unittest.TestCase):
         with mock.patch.object(hud, "_DIGITS", {"timer": {"0": None}}),                 mock.patch.object(hud, "timer_cells", return_value=[np.zeros((4, 4))] * 4),                 mock.patch.object(hud, "norm_cell", side_effect=lambda c: c),                 mock.patch.object(hud, "_best", side_effect=lambda c, t: (next(digits), 1.0)):
             self.assertIsNone(hud.read_timer(np.zeros((4, 4, 3), np.uint8)))            # ランクマッチ: 3:00 より長いのは読み誤り
             self.assertEqual(hud.read_timer(np.zeros((4, 4, 3), np.uint8), 300), 300)   # 5 分のルーム
+
+
+class ReadPriorityTest(unittest.TestCase):
+    @staticmethod
+    def _draw_mark(f, side, slot):
+        hud = team_timeline.team_hud
+        x = (hud.PRIORITY_X[side][0] + hud.PRIORITY_X[side][1]) // 2
+        y = hud.TARGET_SLOT_Y[side][slot - 1]
+        # 実測の黄色い「!」（HSV: H=25, S=185, V=220 → BGR 約 (60, 195, 220)）
+        bgr = (60, 195, 220)
+        f[y + 1:y + 9, x:x + 2] = bgr
+        f[y + 11:y + 13, x:x + 2] = bgr
+
+    def test_detects_single_mark_none_and_rejects_noise(self):
+        hud = team_timeline.team_hud
+        f = np.full((1080, 1920, 3), 35, np.uint8)
+        self.assertEqual(hud.read_priority(f), (None, None))
+
+        # opp 1 番に「!」
+        self._draw_mark(f, "opp", 1)
+        self.assertEqual(hud.read_priority(f), ("opp", 1))
+
+        # own 2 番にも同時に出たらノイズとみなして None
+        self._draw_mark(f, "own", 2)
+        self.assertIsNone(hud.read_priority(f))
+
+        # own 2 番だけなら ("own", 2)
+        f[:] = 35
+        self._draw_mark(f, "own", 2)
+        self.assertEqual(hud.read_priority(f), ("own", 2))
+
+        # 枠全体が黄色い爆発は「!」ではない → (None, None)
+        f[:] = 35
+        x0, x1 = hud.PRIORITY_X["opp"]
+        y0 = hud.TARGET_SLOT_Y["opp"][0]
+        f[y0 + hud.PRIORITY_DY[0]:y0 + hud.PRIORITY_DY[1], x0:x1] = (60, 195, 220)
+        self.assertEqual(hud.read_priority(f), (None, None))
+
+        # 大きさの違う画面は None
+        self.assertIsNone(hud.read_priority(np.zeros((4, 4, 3), np.uint8)))
+
+
+class PriorityTimelineTest(unittest.TestCase):
+    def test_priority_cleared_and_reappears_without_feed(self):
+        none = (None, None)
+        opp1 = ("opp", 1)
+        # 0〜9 秒目: 誰もプライオリティでない（開始直後に解除イベントは出さない）
+        steps = [step(180 - i, priority=none) for i in range(10)]
+        # 10〜29 秒目: BETA 1 がプライオリティ（流れる表示 + HUD「!」。重複しない）
+        steps += [step(170, feed=[("priority", "BETA", 1)], priority=opp1)]
+        steps += [step(169 - i, priority=opp1) for i in range(19)]
+        # 30〜39 秒目: BETA 1 撃破で「!」が消える（2 回連続で解除確定、時刻は最初に消えた 30.0）
+        steps += [step(150 - i, priority=none) for i in range(10)]
+        # 40〜49 秒目: 再出撃で流れる表示なしに「!」が復帰（時刻は 40.0）
+        steps += [step(140 - i, priority=opp1) for i in range(10)]
+        out = run(steps, own_side="ALPHA")
+        qs = [e for e in out["timeline"] if e[0] == "q"]
+        self.assertEqual(qs, [["q", 10.0, "b", 1], ["q", 30.0, None, None], ["q", 40.0, "b", 1]])
+        # 10〜30 (20 秒) + 40〜180 (140 秒) = 160 秒
+        self.assertEqual(out["summary"]["priority_sec"], {"b": {"1": 160}})
+
+    def test_single_none_frame_does_not_clear_priority(self):
+        opp1 = ("opp", 1)
+        steps = [step(180 - i, priority=(None, None)) for i in range(5)]
+        steps += [step(175, feed=[("priority", "BETA", 1)], priority=opp1)]
+        steps += [step(174, priority=opp1), step(173, priority=(None, None)), step(172, priority=opp1)]
+        out = run(steps, own_side="ALPHA")
+        qs = [e for e in out["timeline"] if e[0] == "q"]
+        self.assertEqual(qs, [["q", 5.0, "b", 1]])
+        self.assertEqual(out["summary"]["priority_sec"], {"b": {"1": 175}})
+
+    def test_cross_team_switch_closes_previous_team_priority(self):
+        steps = [step(180 - i) for i in range(10)]
+        steps += [step(170, feed=[("priority", "BETA", 1)])] + [step(169 - i) for i in range(49)]
+        steps += [step(120, feed=[("priority", "ALPHA", 2)])] + [step(119 - i) for i in range(5)]
+        out = run(steps, own_side="ALPHA")
+        # 10〜60 (50 秒) は BETA 1、60〜180 (120 秒) は ALPHA 2（両陣営が重なって合計 180 秒を超えない）
+        self.assertEqual(out["summary"]["priority_sec"], {"b": {"1": 50}, "a": {"2": 120}})
 
 
 class StartEpochTest(unittest.TestCase):
