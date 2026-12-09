@@ -169,6 +169,17 @@ class FlowTest(unittest.TestCase):
                 team.record_team_match(self.ctx)
         self.assertEqual(self.hooks.calls, ["started", ("ended", False)])
 
+    def test_missing_result_screen_falls_back_to_hud_totals(self):
+        fake_timeline = mock.MagicMock()
+        fake_timeline.hud_totals.return_value = {"own": 820, "opp": 540}
+        fake_timeline.finish.return_value = None
+        fake_timeline.start_epoch.return_value = None
+        with mock.patch.object(team, "TeamTimeline", return_value=fake_timeline):
+            payload, _ = self.run_flow((None, "win", "ALPHA"))
+        self.assertEqual(payload["result"], "win")
+        self.assertEqual(payload["result_basis"], "banner")
+        self.assertEqual((payload["own_points"], payload["opp_points"]), (820, 540))
+
 
 class DimmedResultTest(unittest.TestCase):
     """ランクポイント変動のダイアログで暗くなったリザルト画面"""

@@ -167,11 +167,21 @@ def _record(ctx: MonitorContext) -> dict | None:
     if (rate_before is not None or rate_note != "not_s_rank") and _wait_for_team_lobby(ctx):
         rate_after, place_after = _read_rate_after(ctx, rate_before, rate_note)
 
+    hud = timeline.hud_totals()
     if result is not None:
-        hud = timeline.hud_totals()
         for note in result.settle_points(hud.get("own"), hud.get("opp")):
             log(f"[チーム戦] リザルト画面の合計を直しました: {note}")
     payload = team_match.build_payload(played_at, ended_at, result, banner, hud_side, rate_before, rate_after, _app_version(ctx))
+    # リザルト画面が読めない・一部欠損のときは、試合中の HUD 合計からポイントを補う
+    filled = False
+    if payload["own_points"] is None and hud.get("own") is not None:
+        payload["own_points"] = hud["own"]
+        filled = True
+    if payload["opp_points"] is None and hud.get("opp") is not None:
+        payload["opp_points"] = hud["opp"]
+        filled = True
+    if filled:
+        log(f"[チーム戦] リザルト画面のポイントが欠けているため、試合中の HUD 合計で補いました: {payload['own_points']}-{payload['opp_points']}")
     # 総合順位（ロビーの RANK の PLACE。S ランクだけ）。本人の記録としてだけ使う
     payload["place_before"], payload["place_after"] = place_before, place_after
     # 試合の流れ（ポイントの推移・撃破・プライオリティ・自分の撃破）。最後の合計は、リザルト画面の値で補う
