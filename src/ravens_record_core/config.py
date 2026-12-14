@@ -33,6 +33,10 @@ def default_data_dir() -> Path:
 @dataclass(frozen=True)
 class Config:
     trigger_exe: str = DEFAULT_TRIGGER_EXE
+    target_window_title: str | None = None  # 指定ウィンドウ監視（ベータ）: 実行ファイル名とタイトル部分一致で対象ウィンドウを絞る
+    video_device_name: str | None = None    # 映像デバイス監視（ベータ）: OBS 仮想カメラ / キャプチャボードのデバイス名
+    video_device_index: int | None = None   # 映像デバイス監視（ベータ）: フォールバック用の DirectShow インデックス
+    video_frame_shm: str | None = None      # 映像デバイス監視（ベータ）: 親→子プロセスへ最新フレームを渡す共有メモリ名
     data_dir: Path = field(default_factory=default_data_dir)
     tesseract_dir: Path | None = None   # None なら、同梱 → PATH → よくあるインストール先の順に探す
     json_logs: bool = False             # 標準出力のログを JSON Lines にする
@@ -56,6 +60,17 @@ class Config:
         values: dict = {}
         if env.get("RRC_TRIGGER_EXE"):
             values["trigger_exe"] = env["RRC_TRIGGER_EXE"]
+        if env.get("RRC_TARGET_WINDOW_TITLE"):
+            values["target_window_title"] = env["RRC_TARGET_WINDOW_TITLE"]
+        if env.get("RRC_VIDEO_DEVICE_NAME"):
+            values["video_device_name"] = env["RRC_VIDEO_DEVICE_NAME"]
+        if env.get("RRC_VIDEO_DEVICE_INDEX"):
+            try:
+                values["video_device_index"] = int(env["RRC_VIDEO_DEVICE_INDEX"])
+            except ValueError:
+                pass
+        if env.get("RRC_VIDEO_FRAME_SHM"):
+            values["video_frame_shm"] = env["RRC_VIDEO_FRAME_SHM"]
         if env.get("RRC_DATA_DIR"):
             values["data_dir"] = Path(env["RRC_DATA_DIR"])
         if env.get("RRC_TESSERACT_DIR"):
@@ -68,6 +83,14 @@ class Config:
     def to_env(self) -> dict[str, str]:
         """子プロセスへ渡す環境変数（from_env で同じ設定に戻る）"""
         env = {"RRC_TRIGGER_EXE": self.trigger_exe, "RRC_DATA_DIR": str(self.data_dir)}
+        if self.target_window_title:
+            env["RRC_TARGET_WINDOW_TITLE"] = self.target_window_title
+        if self.video_device_name:
+            env["RRC_VIDEO_DEVICE_NAME"] = self.video_device_name
+        if self.video_device_index is not None:
+            env["RRC_VIDEO_DEVICE_INDEX"] = str(self.video_device_index)
+        if self.video_frame_shm:
+            env["RRC_VIDEO_FRAME_SHM"] = self.video_frame_shm
         if self.tesseract_dir is not None:
             env["RRC_TESSERACT_DIR"] = str(self.tesseract_dir)
         if self.json_logs:

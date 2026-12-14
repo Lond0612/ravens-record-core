@@ -10,6 +10,7 @@ AC6 のプロセス・ウィンドウの見つけ方（各検出器・monitor �
 AC6 が見つからないときに、原因を調べるための診断の文（diagnose）も出す。
 """
 
+import os
 from typing import Optional
 
 import psutil
@@ -18,6 +19,34 @@ import win32process
 
 # ゲームのウィンドウのタイトル（英語版・日本語版とも「ARMORED CORE™ VI FIRES OF RUBICON™」）
 GAME_TITLE_PREFIX = "ARMORED CORE"
+
+# 指定ウィンドウ監視（ベータ）用のタイトル条件（None のときは従来の AC6 本体監視）
+_target_window_title: Optional[str] = (os.environ.get("RRC_TARGET_WINDOW_TITLE") or "").strip() or None
+
+_EXCLUDED_WINDOW_EXES = frozenset({
+    "ravensrecord.exe",
+    "rrc.exe",
+    "explorer.exe",
+    "textinputhost.exe",
+    "applicationframehost.exe",
+    "searchhost.exe",
+    "startmenuexperiencehost.exe",
+    "shellexperiencehost.exe",
+    "systemsettings.exe",
+    "taskmgr.exe",
+})
+
+
+def set_target_window_title(title: Optional[str]) -> None:
+    """指定ウィンドウ監視のタイトル条件を設定する（None または空文字で通常の AC6 監視に戻す）。"""
+    global _target_window_title
+    cleaned = (title or "").strip()
+    _target_window_title = cleaned or None
+
+
+def get_target_window_title() -> Optional[str]:
+    """現在設定されている指定ウィンドウのタイトル条件（通常モードなら None）。"""
+    return _target_window_title
 
 
 def process_name(pid: int) -> Optional[str]:
@@ -55,10 +84,84 @@ def is_game_window(hwnd, exe_name: str, names: Optional[dict[int, Optional[str]]
     if pid is None:
         return False
     name = cached_process_name(pid, names)
+    if _target_window_title is not None:
+        if name is None or name.lower() != exe_name.lower():
+            return False
+        try:
+            title = (win32gui.GetWindowText(hwnd) or "").strip()
+        except Exception:
+            return False
+        return _target_window_title.lower() in title.lower()
     if name is not None:
         return name.lower() == exe_name.lower()
     # プロセス名を取得できないときだけ、ウィンドウのタイトルで判断する
     return _is_game_title(win32gui.GetWindowText(hwnd))
+
+
+def find_target_window(exe_name: str, title_substr: Optional[str] = None) -> Optional[int]:
+    """指定ウィンドウ監視（ベータ）: exe_name とタイトル部分一致で見えているウィンドウを探す。"""
+    target_title = (title_substr if title_substr is not None else _target_window_title) or ""
+    target_title = target_title.strip().lower()
+    if not exe_name or not target_title:
+        return None
+    found: list[int] = []
+    names: dict[int, Optional[str]] = {}
+
+    def handler(hwnd, _):
+        if found or not win32gui.IsWindowVisible(hwnd):
+            return
+        try:
+            title = (win32gui.GetWindowText(hwnd) or "").strip()
+        except Exception:
+            return
+        if target_title not in title.lower():
+            return
+        pid = _window_pid(hwnd)
+        if pid is None:
+            return
+        name = cached_process_name(pid, names)
+        if name is not None and name.lower() == exe_name.lower():
+            found.append(hwnd)
+
+    try:
+        win32gui.EnumWindows(handler, None)
+    except Exception:
+        return None
+    return found[0] if found else None
+
+
+def list_capturable_windows() -> list[dict]:
+    """指定ウィンドウ監視（ベータ）の候補ウィンドウ一覧（表示中かつ一定サイズ以上）。"""
+    results: list[dict] = []
+    names: dict[int, Optional[str]] = {}
+
+    def handler(hwnd, _):
+        if not win32gui.IsWindowVisible(hwnd) or win32gui.IsIconic(hwnd):
+            return
+        try:
+            title = (win32gui.GetWindowText(hwnd) or "").strip()
+            if not title:
+                return
+            l, t, r, b = win32gui.GetClientRect(hwnd)
+        except Exception:
+            return
+        w, h = r - l, b - t
+        if w < 200 or h < 120:
+            return
+        pid = _window_pid(hwnd)
+        if pid is None:
+            return
+        exe = cached_process_name(pid, names)
+        if not exe or exe.lower() in _EXCLUDED_WINDOW_EXES:
+            return
+        results.append({"exe": exe, "title": title, "width": w, "height": h})
+
+    try:
+        win32gui.EnumWindows(handler, None)
+    except Exception:
+        return []
+    results.sort(key=lambda item: (item["exe"].lower(), item["title"].lower()))
+    return results
 
 
 def find_game_window_by_title(exe_name: str) -> Optional[int]:

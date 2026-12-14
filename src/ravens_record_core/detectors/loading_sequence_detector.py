@@ -44,7 +44,7 @@ from mss import mss
 from mss.exception import ScreenShotError
 
 from ravens_record_core import logger, paths
-from ravens_record_core.system import gamewindow, screencap
+from ravens_record_core.system import gamewindow, screencap, videodevice
 
 PW_RENDERFULLCONTENT = 2
 # 1 = PW_CLIENTONLY。クライアント領域だけを撮る（付けないと、ウィンドウモードでは枠とタイトルバーの分だけ
@@ -159,6 +159,8 @@ def capture_window_frame(hwnd) -> Optional[np.ndarray]:
 
 def capture_frame_with_fallback(target_exe: Optional[str] = None, monitor_index: int = 1) -> Optional[np.ndarray]:
     """AC6ウィンドウを直接キャプチャし、失敗時のみモニタ全体にフォールバックする"""
+    if videodevice.is_active():
+        return videodevice.grab_frame()
     target_exe = target_exe or paths.trigger_exe()
     hwnd = find_target_window(target_exe)
     if hwnd is not None and win32gui.IsIconic(hwnd):

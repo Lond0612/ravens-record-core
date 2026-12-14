@@ -30,7 +30,7 @@ import psutil  # noqa: E402
 
 from ravens_record_core import logger, paths
 from ravens_record_core.detectors.loadingbar import detect_loading_bar  # noqa: E402
-from ravens_record_core.system import gamewindow, screencap  # noqa: E402
+from ravens_record_core.system import gamewindow, screencap, videodevice  # noqa: E402
 
 EVENT = "loading_watch"
 
@@ -182,11 +182,18 @@ def run(timeout_sec: float, parent_pid: int | None) -> int:
                 if not psutil.pid_exists(parent_pid):
                     return 0
 
-            hwnd = find_game_window(exe_name)
-            img = source.grab(hwnd) if hwnd is not None else None
-            if hwnd is None and elapsed >= 10.0 and not no_window_logged:
-                _log("[ロード画面監視] [警告] ゲームのウィンドウが見つかりません")
-                no_window_logged = True
+            if videodevice.is_active():
+                hwnd = -1
+                img = videodevice.grab_frame()
+                if img is None and elapsed >= 10.0 and not no_window_logged:
+                    _log("[ロード画面監視] [警告] 映像デバイスからフレームを取得できません")
+                    no_window_logged = True
+            else:
+                hwnd = find_game_window(exe_name)
+                img = source.grab(hwnd) if hwnd is not None else None
+                if hwnd is None and elapsed >= 10.0 and not no_window_logged:
+                    _log("[ロード画面監視] [警告] ゲームのウィンドウが見つかりません")
+                    no_window_logged = True
 
             if img is not None:
                 frames += 1

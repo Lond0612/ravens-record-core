@@ -30,7 +30,7 @@ from mss.exception import ScreenShotError
 
 from ravens_record_core import logger, paths
 from ravens_record_core.ocr import ocr_shapes
-from ravens_record_core.system import gamewindow, screencap, tesseract_setup
+from ravens_record_core.system import gamewindow, screencap, tesseract_setup, videodevice
 
 # 画面左上のモード表示ROI（AC6ウィンドウのクライアント領域に対する相対座標 %）
 MODE_ROI_PERCENT = {
@@ -245,6 +245,9 @@ def detect_mode(img_bgr: np.ndarray, in_match: bool = False) -> ModeResult:
 def capture_game_window(target_exe: Optional[str] = None) -> tuple[Optional[int], Optional[np.ndarray]]:
     """(ゲームのウィンドウ, クライアント領域の画像)。ウィンドウが無ければ (None, None)、最小化中・撮れなければ画像が None。
     画面の見張り（ScreenStateWatcher）は、1 回撮ったものを、モード・マッチング状態の両方の読み取りに渡す（shot。2 回撮らない）"""
+    if videodevice.is_active():
+        frame = videodevice.grab_frame()
+        return (-1, frame) if frame is not None else (None, None)
     target_exe = target_exe or paths.trigger_exe()
     hwnd = find_target_window(target_exe)
     if hwnd is None:

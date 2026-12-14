@@ -11,7 +11,7 @@ import psutil
 from ravens_record_core import logger
 from ravens_record_core.config import Config
 from ravens_record_core.hooks import Hooks, Status
-from ravens_record_core.system import gamewindow
+from ravens_record_core.system import gamewindow, videodevice
 
 if TYPE_CHECKING:
     from ravens_record_core.detectors.screen_state_watcher import ScreenStateWatcher
@@ -119,10 +119,17 @@ _title_fallback_logged = False
 def is_process_running(target_file: str) -> bool:
     """監視するゲーム（target_file）が実行中か。
 
-    プロセス名で見つからないときは、プロセス名を取得できない「ARMORED CORE」のウィンドウがあれば、実行中とみなす
+    指定ウィンドウ監視（ベータ）が有効なときは、該当タイトルのウィンドウが開いているかで判定する。
+    通常時はプロセス名で見つからないとき、プロセス名を取得できない「ARMORED CORE」のウィンドウがあれば実行中とみなす
     （環境によって、ゲームのプロセス名を取得できないことがあるため。gamewindow を参照）。
     """
     target_name = os.path.basename(target_file).lower()
+
+    if videodevice.is_active():
+        return videodevice.is_available()
+
+    if gamewindow.get_target_window_title() is not None:
+        return gamewindow.find_target_window(target_name) is not None
 
     try:
         # 名前だけで列挙する（'exe' も求めると、全プロセスを開いて実行ファイルの場所を読むため重い）。

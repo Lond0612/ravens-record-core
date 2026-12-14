@@ -31,7 +31,7 @@ from mss.exception import ScreenShotError
 
 from ravens_record_core import logger, paths
 from ravens_record_core.ocr import ocr_shapes
-from ravens_record_core.system import gamewindow, screencap, tesseract_setup
+from ravens_record_core.system import gamewindow, screencap, tesseract_setup, videodevice
 
 # 画面右上のマッチング状態表示ROI（AC6ウィンドウのクライアント領域に対する相対座標 %）
 # 言語によって文字列の長さが変わる（英語「Matchmaking」〜韓国語「대전을 시작합니다」等）ため、
@@ -349,6 +349,9 @@ def _note_read(roi_img: np.ndarray, result: StatusResult) -> None:
 def capture_game_window(target_exe: Optional[str] = None) -> tuple[Optional[int], Optional[np.ndarray]]:
     """(ゲームのウィンドウ, クライアント領域の画像)。ウィンドウが無ければ (None, None)、最小化中・撮れなければ画像が None
     （mode_detector.capture_game_window と同じ）"""
+    if videodevice.is_active():
+        frame = videodevice.grab_frame()
+        return (-1, frame) if frame is not None else (None, None)
     target_exe = target_exe or paths.trigger_exe()
     hwnd = find_target_window(target_exe)
     if hwnd is None:

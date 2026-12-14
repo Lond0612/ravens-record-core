@@ -20,12 +20,21 @@ def init(config: Config | None = None) -> Config:
     """設定を決め、ログの形式と Tesseract を整える（何度呼んでもよい。最後に渡したものを使う）"""
     global _config
     from ravens_record_core import logger
-    from ravens_record_core.system import tesseract_setup
+    from ravens_record_core.system import gamewindow, tesseract_setup, videodevice
 
     with _lock:
         _config = config or Config.from_env()
     if _config.json_logs:
         logger.set_json_mode(True)
+    gamewindow.set_target_window_title(_config.target_window_title)
+    shm_name = videodevice.configure(
+        name=_config.video_device_name,
+        index=_config.video_device_index,
+        shm_name=_config.video_frame_shm,
+    )
+    if shm_name and _config.video_frame_shm != shm_name:
+        with _lock:
+            _config = _config.with_changes(video_frame_shm=shm_name)
     tesseract_setup.configure(_config.tesseract_dir)
     return _config
 
@@ -43,5 +52,7 @@ def config() -> Config:
 def reset() -> None:
     """設定を忘れる（テスト用）"""
     global _config
+    from ravens_record_core.system import videodevice
+    videodevice.stop()
     with _lock:
         _config = None

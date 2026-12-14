@@ -88,6 +88,8 @@ class Recorder:
         monitor = self._monitor
         if monitor is not None:
             monitor.stop_everything()
+        from ravens_record_core.system import videodevice
+        videodevice.stop()
 
 
 def watch(config: Config | None = None, hooks: Hooks | None = None) -> None:

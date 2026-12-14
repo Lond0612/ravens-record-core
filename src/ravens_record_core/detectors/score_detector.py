@@ -35,7 +35,7 @@ import win32gui
 
 from ravens_record_core import logger, paths
 from ravens_record_core.detectors import match_end
-from ravens_record_core.system import aspect_probe, gamewindow, screencap
+from ravens_record_core.system import aspect_probe, gamewindow, screencap, videodevice
 
 # 対象プロセスの実行ファイル名は Config.trigger_exe（paths.trigger_exe()）。
 # ウィンドウタイトルは言語設定等で変わりうるため、より安定するexe名で照合する。
@@ -588,37 +588,51 @@ def main(argv: list[str] | None = None) -> None:
             while True:
                 loop_start = time.monotonic()
 
-                # 対象ウィンドウ（覚えた hwnd が閉じた・隠れたときと、WINDOW_RESEARCH_SEC 秒ごとに探し直す。
-                # 移動・リサイズには、毎ループのクライアント領域の読み直しで追従する。TargetWindowCache を参照）
-                hwnd = target_window.get(loop_start)
-
-                window_time.add(loop_start, minimized=hwnd is not None and bool(win32gui.IsIconic(hwnd)))
-
+                device_mode = videodevice.is_active()
+                device_frame = None
                 region = None
-                if hwnd is None:
-                    if loop_start - last_window_warning >= WINDOW_WARNING_INTERVAL_SEC:
-                        log(f"[警告] ウィンドウが見つかりません（対象プロセス: {target_exe!r}）。ゲームが起動しているか確認してください。")
-                        last_window_warning = loop_start
-                elif win32gui.IsIconic(hwnd):
-                    if loop_start - last_window_warning >= WINDOW_WARNING_INTERVAL_SEC:
-                        log("[警告] 対象ウィンドウが最小化されています。")
+                if device_mode:
+                    window_time.add(loop_start, minimized=False)
+                    device_frame = videodevice.grab_frame()
+                    if device_frame is not None:
+                        region = (0, 0, device_frame.shape[1], device_frame.shape[0])
+                    elif loop_start - last_window_warning >= WINDOW_WARNING_INTERVAL_SEC:
+                        log("[警告] 映像デバイスからフレームを取得できません。OBS 仮想カメラ / キャプチャボードの状態を確認してください。")
                         last_window_warning = loop_start
                 else:
-                    region = get_client_region_on_screen(hwnd)
-                    if region is None and loop_start - last_window_warning >= WINDOW_WARNING_INTERVAL_SEC:
-                        log("[警告] 対象ウィンドウのクライアント領域取得に失敗しました。")
-                        last_window_warning = loop_start
+                    # 対象ウィンドウ（覚えた hwnd が閉じた・隠れたときと、WINDOW_RESEARCH_SEC 秒ごとに探し直す。
+                    # 移動・リサイズには、毎ループのクライアント領域の読み直しで追従する。TargetWindowCache を参照）
+                    hwnd = target_window.get(loop_start)
+
+                    window_time.add(loop_start, minimized=hwnd is not None and bool(win32gui.IsIconic(hwnd)))
+
+                    if hwnd is None:
+                        if loop_start - last_window_warning >= WINDOW_WARNING_INTERVAL_SEC:
+                            log(f"[警告] ウィンドウが見つかりません（対象プロセス: {target_exe!r}）。ゲームが起動しているか確認してください。")
+                            last_window_warning = loop_start
+                    elif win32gui.IsIconic(hwnd):
+                        if loop_start - last_window_warning >= WINDOW_WARNING_INTERVAL_SEC:
+                            log("[警告] 対象ウィンドウが最小化されています。")
+                            last_window_warning = loop_start
+                    else:
+                        region = get_client_region_on_screen(hwnd)
+                        if region is None and loop_start - last_window_warning >= WINDOW_WARNING_INTERVAL_SEC:
+                            log("[警告] 対象ウィンドウのクライアント領域取得に失敗しました。")
+                            last_window_warning = loop_start
 
                 if region is not None:
                     left, top, width, height = region
                     is_in_duplicate_window = (loop_start - last_log_time < DUPLICATE_LOG_WINDOW_SEC)
 
-                    # もう一つの撮影（手前なら DXGI）で、マスを判定する（撮れなかった回は、前の判定のまま）
-                    try:
-                        frame2 = source.grab(hwnd)
-                    except Exception as e:
-                        frame2 = None
-                        log(f"[警告] もう一つの撮影に失敗しました: {e!r}")
+                    if device_mode:
+                        frame2 = device_frame
+                    else:
+                        # もう一つの撮影（手前なら DXGI）で、マスを判定する（撮れなかった回は、前の判定のまま）
+                        try:
+                            frame2 = source.grab(hwnd)
+                        except Exception as e:
+                            frame2 = None
+                            log(f"[警告] もう一つの撮影に失敗しました: {e!r}")
                     if probe_at is not None and frame2 is not None and loop_start >= probe_at:
                         probe_at = None
                         aspect_probe.observe(frame2, aspect_probe.IN_MATCH_SCENE)  # 黒い帯を除く前の画面
@@ -629,8 +643,8 @@ def main(argv: list[str] | None = None) -> None:
                         metrics2 = judge_boxes(frame2, w2, h2, pending_states2, stable_counters2, current_scores2,
                                                weak=weak_lit2, now=loop_start)
 
-                    # DXGI で画面の更新が届いている間は、mss の撮影を省く（カクつき対策。v1.5.5）
-                    skip_mss = frame2 is not None and source.backend == "dxgi" and dxgi_fresh.update(frame2, loop_start)
+                    # DXGI で画面の更新が届いている間（または映像デバイス入力時）は、mss の撮影を省く
+                    skip_mss = device_mode or (frame2 is not None and source.backend == "dxgi" and dxgi_fresh.update(frame2, loop_start))
                     if skip_mss:
                         frame = frame2
                         box_metrics = metrics2
