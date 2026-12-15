@@ -19,7 +19,10 @@ def test_resolve_device_index_by_name_and_fallback():
     assert videodevice.resolve_device_index("OBS Virtual Camera", 0, devices=devices) == 1
     assert videodevice.resolve_device_index("obs virtual", 0, devices=devices) == 1
     assert videodevice.resolve_device_index("HD60", 0, devices=devices) == 2
-    assert videodevice.resolve_device_index("Unknown Device", 2, devices=devices) == 2
+    # 列挙に成功して該当名が無ければ、別デバイス誤接続防止のため None を返す
+    assert videodevice.resolve_device_index("Unknown Device", 2, devices=devices) is None
+    # 列挙が空（取得失敗）のときだけフォールバック番号を使う
+    assert videodevice.resolve_device_index("Unknown Device", 2, devices=[]) == 2
     assert videodevice.resolve_device_index(None, 1, devices=devices) == 1
 
 
@@ -191,7 +194,9 @@ def test_configure_generates_randomized_shm_name(monkeypatch):
     seen: list[str] = []
 
     class DummySource:
-        def __init__(self, _name, _idx, shm_name):
+        def __init__(self, name, idx, shm_name):
+            self.device_name = name
+            self.device_index = idx
             seen.append(shm_name)
 
         def stop(self):
@@ -200,6 +205,7 @@ def test_configure_generates_randomized_shm_name(monkeypatch):
     monkeypatch.setattr(videodevice, "VideoDeviceSource", DummySource)
     try:
         n1 = videodevice.configure(name="OBS Virtual Camera", index=0)
+        videodevice.stop()
         n2 = videodevice.configure(name="OBS Virtual Camera", index=0)
         assert n1 is not None and n2 is not None
         assert n1 != n2
@@ -207,3 +213,89 @@ def test_configure_generates_randomized_shm_name(monkeypatch):
         assert len(n1.rsplit("_", 1)[-1]) == 16
     finally:
         videodevice.stop()
+
+
+def test_configure_reuses_same_device_without_reopening(monkeypatch):
+    created = 0
+    stopped = 0
+
+    class DummySource:
+        def __init__(self, name, idx, shm_name):
+            nonlocal created
+            created += 1
+            self.device_name = name
+            self.device_index = idx
+            self.shm_name = shm_name
+
+        def stop(self):
+            nonlocal stopped
+            stopped += 1
+
+    monkeypatch.setattr(videodevice, "VideoDeviceSource", DummySource)
+    monkeypatch.setattr(videodevice.time, "sleep", lambda _s: None)
+    try:
+        shm1 = videodevice.configure(name="OBS Virtual Camera", index=1)
+        shm2 = videodevice.configure(name="OBS Virtual Camera", index=1)
+        assert shm1 == shm2
+        assert created == 1
+        assert stopped == 0
+
+        # デバイスが変わったときだけ作り直す
+        shm3 = videodevice.configure(name="UGREEN 25773", index=0)
+        assert shm3 != shm1
+        assert created == 2
+        assert stopped == 1
+    finally:
+        videodevice.stop()
+
+
+def test_open_capture_falls_back_to_mjpg_and_warms_up(monkeypatch):
+    import cv2
+
+    mjpg_fourcc = cv2.VideoWriter_fourcc(*"MJPG")
+    frame = np.full((720, 1280, 3), 128, dtype=np.uint8)
+
+    class DummyCap:
+        def __init__(self, _idx, _flag):
+            self.fourcc = None
+            self.reads = 0
+
+        def isOpened(self):
+            return True
+
+        def set(self, prop, value):
+            if prop == cv2.CAP_PROP_FOURCC:
+                self.fourcc = value
+                self.reads = 0
+            return True
+
+        def read(self):
+            self.reads += 1
+            # デフォルト形式では失敗し続け、MJPG へ切り替えた後 2 フレーム目で成功する
+            if self.fourcc == mjpg_fourcc and self.reads >= 2:
+                return True, frame
+            return False, None
+
+        def release(self):
+            pass
+
+    monkeypatch.setattr(videodevice.cv2, "VideoCapture", DummyCap)
+    monkeypatch.setattr(videodevice, "list_video_devices", lambda: [{"index": 1, "name": "UGREEN 25773"}])
+
+    src = videodevice.VideoDeviceSource.__new__(videodevice.VideoDeviceSource)
+    src.device_name = "UGREEN 25773"
+    src.device_index = 0
+    src._lock = videodevice.threading.Lock()
+    src._stop = videodevice.threading.Event()
+    src._frame = None
+    src._frame_at = 0.0
+    src._backend = None
+    src._resolved_index = None
+    src._resolution = None
+    src._writer = type("W", (), {"write": lambda self, _f: None})()
+
+    cap, bname, idx = src._open_capture()
+    assert cap is not None
+    assert idx == 1
+    assert cap.fourcc == mjpg_fourcc
+    assert src._resolution == (1280, 720)

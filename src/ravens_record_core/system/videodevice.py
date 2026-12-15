@@ -165,7 +165,8 @@ def list_video_devices() -> list[dict]:
 
 
 def resolve_device_index(name: Optional[str], fallback_index: Optional[int], devices: Optional[list[dict]] = None) -> Optional[int]:
-    """デバイス名から現在の DirectShow インデックスを解決する（USB 抜き差しによる番号ズレを吸収）。"""
+    """デバイス名から現在の DirectShow インデックスを解決する（USB 抜き差しによる番号ズレを吸収）。
+    デバイス一覧の取得に成功して該当名が見つからなかったときは、別デバイス（Web カメラ等）の誤接続を防ぐため None を返す。"""
     cleaned = (name or "").strip().lower()
     if cleaned:
         items = list_video_devices() if devices is None else devices
@@ -175,6 +176,8 @@ def resolve_device_index(name: Optional[str], fallback_index: Optional[int], dev
         for item in items:
             if cleaned in (item.get("name") or "").strip().lower():
                 return int(item["index"])
+        if items:
+            return None
     return fallback_index
 
 
@@ -322,6 +325,18 @@ class VideoDeviceSource:
         self._thread = threading.Thread(target=self._loop, name="rrc-video-device", daemon=True)
         self._thread.start()
 
+    def _read_initial_frame(self, cap: cv2.VideoCapture, attempts: int = 5, delay: float = 0.05) -> Optional[np.ndarray]:
+        """オープン直後の空フレームや初期化待ちを吸収するウォームアップ読み取り。"""
+        for i in range(attempts):
+            if self._stop.is_set():
+                return None
+            ok, frame = cap.read()
+            if ok and frame is not None and frame.size > 0:
+                return frame
+            if i + 1 < attempts:
+                self._stop.wait(delay)
+        return None
+
     def _open_capture(self) -> tuple[Optional[cv2.VideoCapture], Optional[str], Optional[int]]:
         devices = list_video_devices() if self.device_name else None
         idx = resolve_device_index(self.device_name, self.device_index, devices=devices)
@@ -342,8 +357,17 @@ class VideoDeviceSource:
                 cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 1080)
                 if hasattr(cv2, "CAP_PROP_BUFFERSIZE"):
                     cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-                ok, frame = cap.read()
-                if ok and frame is not None and frame.size > 0:
+                frame = self._read_initial_frame(cap)
+                fmt_note = ""
+                if frame is None and hasattr(cv2, "CAP_PROP_FOURCC") and hasattr(cv2, "VideoWriter_fourcc"):
+                    # USB 2.0 等で無圧縮 YUY2 1080p60 の帯域が足りない環境向けに MJPG へフォールバック
+                    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+                    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1920)
+                    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 1080)
+                    frame = self._read_initial_frame(cap)
+                    if frame is not None:
+                        fmt_note = ", format=MJPG"
+                if frame is not None:
                     self._store_frame(frame)
                     h, w = frame.shape[:2]
                     self._backend = bname
@@ -351,7 +375,7 @@ class VideoDeviceSource:
                     self._resolution = (w, h)
                     logger.log(
                         f"[映像デバイス] 接続しました: {self.device_name or f'#{idx}'} "
-                        f"(index={idx}, backend={bname}, {w}x{h})"
+                        f"(index={idx}, backend={bname}{fmt_note}, {w}x{h})"
                     )
                     return cap, bname, idx
                 cap.release()
@@ -497,7 +521,22 @@ def configure(
     cleaned_shm = (shm_name or "").strip() or None
 
     with _state_lock:
-        # いったん既存の接続を閉じる
+        # 同じ設定で既に稼働中なら再オープンせず再利用する（起動時の二重オープン防止）
+        if cleaned_shm is not None:
+            if _source is None and _reader is not None and _active_shm == cleaned_shm:
+                return _active_shm
+        elif cleaned_name is not None or index is not None:
+            if (
+                _reader is None
+                and _source is not None
+                and getattr(_source, "device_name", None) == cleaned_name
+                and getattr(_source, "device_index", None) == index
+                and _active_shm is not None
+            ):
+                return _active_shm
+
+        # 設定が変わった・無効化されたときだけ既存の接続を閉じる
+        had_source = _source is not None
         if _source is not None:
             _source.stop()
             _source = None
@@ -513,6 +552,10 @@ def configure(
 
         if cleaned_name is None and index is None:
             return None
+
+        if had_source:
+            # 排他ロック型 UVC デバイスのドライバ解放を少し待ってから再オープンする
+            time.sleep(0.2)
 
         generated_shm = f"Local\\RavensRecordVideoFrame_{os.getpid()}_{secrets.token_hex(8)}"
         try:
