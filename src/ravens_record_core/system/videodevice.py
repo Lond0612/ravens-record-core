@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import base64
 import ctypes
 import mmap
 import os
@@ -456,16 +457,209 @@ class VideoDeviceSource:
             self._thread.join(timeout=3.0)
 
 
+class ObsVideoSource:
+    """OBS WebSocket v5 の GetSourceScreenshot から 1920x1080 フレームを取得し共有メモリへ配信する。"""
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        password: str,
+        source_name: str,
+        shm_name: str,
+        quality: int = 85,
+    ):
+        self.obs_host = (host or "127.0.0.1").strip() or "127.0.0.1"
+        self.obs_port = int(port or 4455)
+        self.obs_password = password or ""
+        self.obs_source_name = (source_name or "").strip()
+        self.shm_name = shm_name
+        self.quality = int(quality)
+        self._lock = threading.Lock()
+        self._client_lock = threading.Lock()
+        self._client = None
+        self._stop = threading.Event()
+        self._frame: Optional[np.ndarray] = None
+        self._frame_at: float = 0.0
+        self._writer = ShmFrameWriter(shm_name)
+        self._thread = threading.Thread(target=self._loop, name="rrc-obs-source", daemon=True)
+        self._thread.start()
+
+    def get_client(self):
+        with self._client_lock:
+            if self._client is not None and self._client.connected:
+                return self._client
+            return None
+
+    def _store_frame(self, frame: np.ndarray) -> None:
+        img = _fit_frame(frame)
+        now = time.monotonic()
+        with self._lock:
+            self._frame = img
+            self._frame_at = now
+        self._writer.write(img)
+
+    def _decode_screenshot(self, image_data: str) -> Optional[np.ndarray]:
+        if not image_data:
+            return None
+        b64 = image_data.split(",", 1)[1] if "," in image_data else image_data
+        raw = base64.b64decode(b64)
+        buf = np.frombuffer(raw, dtype=np.uint8)
+        frame = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+        if frame is None or frame.size == 0:
+            return None
+        return frame
+
+    def _loop(self) -> None:
+        from ravens_record_core.system.obsws import EVENT_SUB_OUTPUTS, ObsWsClient
+
+        backoff = RECONNECT_INTERVAL_SEC
+        last_warn = 0.0
+        logged_connected = False
+        try:
+            while not self._stop.is_set():
+                client = self.get_client()
+                if client is None:
+                    logged_connected = False
+                    new_client = ObsWsClient(
+                        host=self.obs_host,
+                        port=self.obs_port,
+                        password=self.obs_password,
+                        event_subscriptions=EVENT_SUB_OUTPUTS,
+                    )
+                    try:
+                        new_client.connect()
+                        with self._client_lock:
+                            self._client = new_client
+                        backoff = RECONNECT_INTERVAL_SEC
+                    except Exception as e:
+                        now = time.monotonic()
+                        if now - last_warn >= 15.0:
+                            logger.log(
+                                f"[OBS ソース] OBS WebSocket ({self.obs_host}:{self.obs_port}) に接続できません: {e}"
+                            )
+                            last_warn = now
+                        self._stop.wait(backoff)
+                        backoff = min(backoff * 1.5, 10.0)
+                        continue
+                    client = new_client
+
+                t0 = time.monotonic()
+                try:
+                    res = client.call(
+                        "GetSourceScreenshot",
+                        {
+                            "sourceName": self.obs_source_name,
+                            "imageFormat": "jpg",
+                            "imageWidth": 1920,
+                            "imageHeight": 1080,
+                            "imageCompressionQuality": self.quality,
+                        },
+                        timeout=3.0,
+                    )
+                except Exception as e:
+                    now = time.monotonic()
+                    if now - last_warn >= 15.0:
+                        logger.log(f"[OBS ソース] 映像の取得が途切れました。再接続します: {e}")
+                        last_warn = now
+                    with self._client_lock:
+                        if self._client is client:
+                            self._client = None
+                    client.close()
+                    self._stop.wait(backoff)
+                    backoff = min(backoff * 1.5, 10.0)
+                    continue
+
+                status = res.get("requestStatus") or {}
+                if not status.get("result"):
+                    code = int(status.get("code") or 0)
+                    if code == 207:
+                        # OBS 起動直後の初期化中: 切断せず短く待って再試行
+                        self._stop.wait(0.5)
+                        continue
+                    now = time.monotonic()
+                    if now - last_warn >= 15.0:
+                        logger.log(
+                            f"[OBS ソース] ソース「{self.obs_source_name}」を取得できません "
+                            f"(code={code}: {status.get('comment') or ''})"
+                        )
+                        last_warn = now
+                    self._stop.wait(backoff)
+                    backoff = min(backoff * 1.5, 10.0)
+                    continue
+
+                backoff = RECONNECT_INTERVAL_SEC
+                image_data = (res.get("responseData") or {}).get("imageData") or ""
+                frame = self._decode_screenshot(image_data)
+                if frame is not None:
+                    now = time.monotonic()
+                    if not logged_connected:
+                        h, w = frame.shape[:2]
+                        logger.log(
+                            f"[OBS ソース] 接続しました: {self.obs_source_name} "
+                            f"({self.obs_host}:{self.obs_port}, {w}x{h})"
+                        )
+                        logged_connected = True
+                    _notify_frame_sinks(frame, now)
+                    self._store_frame(frame)
+
+                # アプリ内録画中は 30fps 目安、通常監視時は 20fps 目安で間隔調整
+                target_interval = (1.0 / 30.0) if _has_frame_sinks() else TARGET_PUBLISH_INTERVAL_SEC
+                elapsed = time.monotonic() - t0
+                if elapsed < target_interval:
+                    self._stop.wait(target_interval - elapsed)
+        finally:
+            with self._client_lock:
+                c = self._client
+                self._client = None
+            if c is not None:
+                c.close()
+            self._writer.close()
+
+    def is_available(self) -> bool:
+        with self._lock:
+            return self._frame is not None and (time.monotonic() - self._frame_at) <= STALE_TIMEOUT_SEC
+
+    def grab(self) -> Optional[np.ndarray]:
+        with self._lock:
+            if self._frame is None or (time.monotonic() - self._frame_at) > STALE_TIMEOUT_SEC:
+                return None
+            return self._frame.copy()
+
+    def stop(self) -> None:
+        self._stop.set()
+        with self._client_lock:
+            c = self._client
+        if c is not None:
+            c.close()
+        if self._thread.is_alive():
+            self._thread.join(timeout=3.0)
+
+
 # ---------------------------------------------------------------------------
-# モジュール単位のシングルトン状態（親: VideoDeviceSource / 子: ShmFrameReader）
+# モジュール単位のシングルトン状態（親: VideoDeviceSource / ObsVideoSource / 子: ShmFrameReader）
 # ---------------------------------------------------------------------------
 
 _state_lock = threading.Lock()
-_source: Optional[VideoDeviceSource] = None
+_source: Optional[VideoDeviceSource | ObsVideoSource] = None
 _reader: Optional[ShmFrameReader] = None
 _active_shm: Optional[str] = None
 _sinks_lock = threading.Lock()
 _frame_sinks: list[Callable[[np.ndarray, float], None]] = []
+
+
+def _has_frame_sinks() -> bool:
+    with _sinks_lock:
+        return bool(_frame_sinks)
+
+
+def get_obs_client():
+    """ObsVideoSource が稼働中なら、その共有 OBS WebSocket クライアントを返す。"""
+    with _state_lock:
+        src = _source
+    if isinstance(src, ObsVideoSource):
+        return src.get_client()
+    return None
 
 
 def register_frame_sink(callback: Callable[[np.ndarray, float], None]) -> None:
@@ -514,21 +708,41 @@ def configure(
     name: Optional[str] = None,
     index: Optional[int] = None,
     shm_name: Optional[str] = None,
+    obs_host: Optional[str] = None,
+    obs_port: Optional[int] = None,
+    obs_password: Optional[str] = None,
+    obs_source_name: Optional[str] = None,
 ) -> Optional[str]:
-    """映像デバイス入力を有効化または無効化する。親プロセスでは生成した共有メモリ名を返す。"""
+    """映像デバイス入力 / OBS ソース入力を有効化または無効化する。親プロセスでは生成した共有メモリ名を返す。"""
     global _source, _reader, _active_shm
     cleaned_name = (name or "").strip() or None
     cleaned_shm = (shm_name or "").strip() or None
+    cleaned_obs_source = (obs_source_name or "").strip() or None
+    cleaned_obs_host = (obs_host or "127.0.0.1").strip() or "127.0.0.1"
+    cleaned_obs_port = int(obs_port or 4455)
+    cleaned_obs_password = obs_password or ""
 
     with _state_lock:
         # 同じ設定で既に稼働中なら再オープンせず再利用する（起動時の二重オープン防止）
         if cleaned_shm is not None:
             if _source is None and _reader is not None and _active_shm == cleaned_shm:
                 return _active_shm
+        elif cleaned_obs_source is not None:
+            if (
+                _reader is None
+                and isinstance(_source, ObsVideoSource)
+                and _source.obs_host == cleaned_obs_host
+                and _source.obs_port == cleaned_obs_port
+                and _source.obs_password == cleaned_obs_password
+                and _source.obs_source_name == cleaned_obs_source
+                and _active_shm is not None
+            ):
+                return _active_shm
         elif cleaned_name is not None or index is not None:
             if (
                 _reader is None
                 and _source is not None
+                and not isinstance(_source, ObsVideoSource)
                 and getattr(_source, "device_name", None) == cleaned_name
                 and getattr(_source, "device_index", None) == index
                 and _active_shm is not None
@@ -536,7 +750,7 @@ def configure(
                 return _active_shm
 
         # 設定が変わった・無効化されたときだけ既存の接続を閉じる
-        had_source = _source is not None
+        had_device_source = _source is not None and not isinstance(_source, ObsVideoSource)
         if _source is not None:
             _source.stop()
             _source = None
@@ -550,10 +764,26 @@ def configure(
             _active_shm = cleaned_shm
             return cleaned_shm
 
+        if cleaned_obs_source is not None:
+            generated_shm = f"Local\\RavensRecordVideoFrame_{os.getpid()}_{secrets.token_hex(8)}"
+            try:
+                _source = ObsVideoSource(
+                    cleaned_obs_host,
+                    cleaned_obs_port,
+                    cleaned_obs_password,
+                    cleaned_obs_source,
+                    generated_shm,
+                )
+            except OSError as e:
+                logger.log(f"[OBS ソース] 共有メモリを用意できません: {e!r}")
+                return None
+            _active_shm = generated_shm
+            return generated_shm
+
         if cleaned_name is None and index is None:
             return None
 
-        if had_source:
+        if had_device_source:
             # 排他ロック型 UVC デバイスのドライバ解放を少し待ってから再オープンする
             time.sleep(0.2)
 

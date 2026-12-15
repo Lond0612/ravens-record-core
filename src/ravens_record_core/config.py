@@ -36,7 +36,11 @@ class Config:
     target_window_title: str | None = None  # 指定ウィンドウ監視（ベータ）: 実行ファイル名とタイトル部分一致で対象ウィンドウを絞る
     video_device_name: str | None = None    # 映像デバイス監視（ベータ）: OBS 仮想カメラ / キャプチャボードのデバイス名
     video_device_index: int | None = None   # 映像デバイス監視（ベータ）: フォールバック用の DirectShow インデックス
-    video_frame_shm: str | None = None      # 映像デバイス監視（ベータ）: 親→子プロセスへ最新フレームを渡す共有メモリ名
+    video_frame_shm: str | None = None      # 映像デバイス / OBS ソース監視: 親→子プロセスへ最新フレームを渡す共有メモリ名
+    obs_host: str | None = None             # OBS ソース監視（ベータ）: OBS WebSocket ホスト（既定 127.0.0.1）
+    obs_port: int | None = None             # OBS ソース監視（ベータ）: OBS WebSocket ポート（既定 4455）
+    obs_password: str | None = None         # OBS ソース監視（ベータ）: OBS WebSocket パスワード
+    obs_source_name: str | None = None      # OBS ソース監視（ベータ）: GetSourceScreenshot 対象のソース名
     data_dir: Path = field(default_factory=default_data_dir)
     tesseract_dir: Path | None = None   # None なら、同梱 → PATH → よくあるインストール先の順に探す
     json_logs: bool = False             # 標準出力のログを JSON Lines にする
@@ -71,6 +75,17 @@ class Config:
                 pass
         if env.get("RRC_VIDEO_FRAME_SHM"):
             values["video_frame_shm"] = env["RRC_VIDEO_FRAME_SHM"]
+        if env.get("RRC_OBS_HOST"):
+            values["obs_host"] = env["RRC_OBS_HOST"]
+        if env.get("RRC_OBS_PORT"):
+            try:
+                values["obs_port"] = int(env["RRC_OBS_PORT"])
+            except ValueError:
+                pass
+        if env.get("RRC_OBS_PASSWORD"):
+            values["obs_password"] = env["RRC_OBS_PASSWORD"]
+        if env.get("RRC_OBS_SOURCE_NAME"):
+            values["obs_source_name"] = env["RRC_OBS_SOURCE_NAME"]
         if env.get("RRC_DATA_DIR"):
             values["data_dir"] = Path(env["RRC_DATA_DIR"])
         if env.get("RRC_TESSERACT_DIR"):

@@ -31,6 +31,10 @@ def init(config: Config | None = None) -> Config:
         name=_config.video_device_name,
         index=_config.video_device_index,
         shm_name=_config.video_frame_shm,
+        obs_host=_config.obs_host,
+        obs_port=_config.obs_port,
+        obs_password=_config.obs_password,
+        obs_source_name=_config.obs_source_name,
     )
     if shm_name and _config.video_frame_shm != shm_name:
         with _lock:
