@@ -15,7 +15,6 @@ AC6ランクマッチ戦歴記録サービス - マッチング状態判定（�
 import os
 import re
 import time
-from ctypes import windll
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -24,14 +23,13 @@ from typing import Optional
 import cv2
 import numpy as np
 import pytesseract
-import win32gui
-import win32ui
 from mss import mss
 from mss.exception import ScreenShotError
 
 from ravens_record_core import logger, paths
 from ravens_record_core.ocr import ocr_shapes
 from ravens_record_core.system import gamewindow, screencap, tesseract_setup, videodevice
+from ravens_record_core.system.win32_compat import win32gui, win32ui, windll
 
 # 画面右上のマッチング状態表示ROI（AC6ウィンドウのクライアント領域に対する相対座標 %）
 # 言語によって文字列の長さが変わる（英語「Matchmaking」〜韓国語「대전을 시작합니다」等）ため、

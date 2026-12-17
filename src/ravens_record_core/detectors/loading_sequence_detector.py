@@ -30,7 +30,6 @@ AC6ランクマッチ戦歴記録サービス - 対戦開始確定シーケン�
 """
 
 import time
-from ctypes import windll
 from dataclasses import dataclass
 from enum import Enum, auto
 from pathlib import Path
@@ -38,13 +37,12 @@ from typing import Optional
 
 import cv2
 import numpy as np
-import win32gui
-import win32ui
 from mss import mss
 from mss.exception import ScreenShotError
 
 from ravens_record_core import logger, paths
 from ravens_record_core.system import gamewindow, screencap, videodevice
+from ravens_record_core.system.win32_compat import win32gui, win32ui, windll
 
 PW_RENDERFULLCONTENT = 2
 # 1 = PW_CLIENTONLY。クライアント領域だけを撮る（付けないと、ウィンドウモードでは枠とタイトルバーの分だけ

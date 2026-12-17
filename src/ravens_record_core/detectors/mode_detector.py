@@ -16,21 +16,19 @@ DEBUGフラグをTrueにすると、内部処理の詳細ログ（ウィンド�
 import os
 import re
 import time
-from ctypes import windll
 from dataclasses import dataclass
 from typing import Optional
 
 import cv2
 import numpy as np
 import pytesseract
-import win32gui
-import win32ui
 from mss import mss
 from mss.exception import ScreenShotError
 
 from ravens_record_core import logger, paths
 from ravens_record_core.ocr import ocr_shapes
 from ravens_record_core.system import gamewindow, screencap, tesseract_setup, videodevice
+from ravens_record_core.system.win32_compat import win32gui, win32ui, windll
 
 # 画面左上のモード表示ROI（AC6ウィンドウのクライアント領域に対する相対座標 %）
 MODE_ROI_PERCENT = {

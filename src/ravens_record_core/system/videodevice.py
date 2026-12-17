@@ -18,13 +18,14 @@ import sys
 import threading
 import time
 import uuid
-from ctypes import POINTER, WINFUNCTYPE, Structure, byref, c_long, c_uint, c_ulong, c_void_p, c_wchar_p
+from ctypes import POINTER, Structure, byref, c_long, c_uint, c_ulong, c_void_p, c_wchar_p
 from typing import Callable, Optional
 
 import cv2
 import numpy as np
 
 from ravens_record_core import logger
+from ravens_record_core.system.win32_compat import WINFUNCTYPE
 
 # 共有メモリのレイアウト: [magic(4B), seq(8B), width(4B), height(4B), ts_ms(8B), reserved(4B)] + BGR 画素
 _SHM_MAGIC = b"RRF1"

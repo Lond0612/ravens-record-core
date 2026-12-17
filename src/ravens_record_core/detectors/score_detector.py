@@ -31,11 +31,11 @@ from typing import Optional
 import cv2
 import mss
 import numpy as np
-import win32gui
 
 from ravens_record_core import logger, paths
 from ravens_record_core.detectors import match_end
 from ravens_record_core.system import aspect_probe, gamewindow, screencap, videodevice
+from ravens_record_core.system.win32_compat import win32gui
 
 # 対象プロセスの実行ファイル名は Config.trigger_exe（paths.trigger_exe()）。
 # ウィンドウタイトルは言語設定等で変わりうるため、より安定するexe名で照合する。

@@ -66,7 +66,7 @@ def _notify(phase: str, message: str = "", **fields) -> None:
 
 def find_game_window(exe_name: str):
     """ゲームのウィンドウ（表示中で、いちばん大きいもの）"""
-    import win32gui
+    from ravens_record_core.system.win32_compat import win32gui
 
     found = []
     names: dict = {}  # この列挙の間の pid → プロセス名（同じプロセスの名前を何度も取得しない）

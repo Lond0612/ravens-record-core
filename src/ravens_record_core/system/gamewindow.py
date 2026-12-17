@@ -14,8 +14,8 @@ import os
 from typing import Optional
 
 import psutil
-import win32gui
-import win32process
+
+from ravens_record_core.system.win32_compat import win32gui, win32process
 
 # ゲームのウィンドウのタイトル（英語版・日本語版とも「ARMORED CORE™ VI FIRES OF RUBICON™」）
 GAME_TITLE_PREFIX = "ARMORED CORE"

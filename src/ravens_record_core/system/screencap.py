@@ -15,17 +15,16 @@ import ctypes
 import threading
 import time
 import uuid
-from ctypes import POINTER, WINFUNCTYPE, Structure, byref, c_int64, c_long, c_uint, c_void_p, wintypes
+from ctypes import POINTER, Structure, byref, c_int64, c_long, c_uint, c_void_p, wintypes
 from dataclasses import dataclass
 from typing import Optional
 
 import cv2
 import numpy as np
-import win32con
-import win32gui
-import win32ui
 
-user32 = ctypes.WinDLL("user32", use_last_error=True)
+from ravens_record_core.system.win32_compat import WINFUNCTYPE, win32con, win32gui, win32ui, win_dll
+
+user32 = win_dll("user32", use_last_error=True)
 _shell32 = None  # _fullscreen_app_running で初めて使うときに読み込み、あとは使い回す
 
 
