@@ -37,7 +37,7 @@ from typing import Optional
 
 import numpy as np
 
-from ravens_record_core.detectors import en_gauge, match_end, team_hud
+from ravens_record_core.detectors import en_gauge, match_end, single_hud, team_hud
 
 MATCH_SEC = 180
 MAX_STEP = 400          # 1 回の読み取りで増えうるポイントの上限（それより大きい増えは読み誤り）
@@ -106,7 +106,8 @@ class TeamTimeline:
         if not team_hud.available() or frame is None:
             return
         f = team_hud.to_1080(frame)
-        remaining = team_hud.read_timer(f, self.match_sec)
+        # シングルと同じ時計。固定の位置で読めない画面では周囲のずれも探す。
+        remaining = single_hud.read_timer(f, self.match_sec)
         self.timer_visible = remaining is not None   # この回に残り時間が読めたか（チームのカスタムマッチで、試合の終わりを探す手がかり）
         if remaining is not None:
             t = float(self.match_sec - remaining)

@@ -197,6 +197,19 @@ class ReadTimerTest(unittest.TestCase):
         m.assert_called_once_with(f, 300)
         self.assertEqual(single_hud._timer_shift, (0, 0))
 
+    def test_team_clock_shift_starts_timeline(self):
+        from ravens_record_core.detectors.team_timeline import TeamTimeline
+
+        raw, templates = self._synthetic_templates()
+        f = _blank_1080()
+        self._draw_timer_digits(f, raw, "0213", dx=6, dy=-4)
+        timeline = TeamTimeline()
+        with mock.patch.dict(team_hud._DIGITS, timer=templates), mock.patch.object(team_hud, "available", return_value=True):
+            self.assertIsNone(team_hud.read_timer(f, 180))
+            timeline.observe(100.0, f)
+        self.assertTrue(timeline.started)
+        self.assertEqual(timeline.last_t, 47.0)
+
     def test_searches_shift_and_remembers_it(self):
         raw, templates = self._synthetic_templates()
         f = _blank_1080()
