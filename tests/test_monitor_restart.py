@@ -5,6 +5,7 @@
 実行: python -m unittest tests.test_monitor_restart
 """
 
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -16,6 +17,7 @@ import importlib  # noqa: E402
 
 recorder_module = importlib.import_module("ravens_record_core.recorder")
 from ravens_record_core.config import Config  # noqa: E402
+from ravens_record_core.monitor import children  # noqa: E402
 
 
 class MonitorRestartTest(unittest.TestCase):
@@ -57,6 +59,38 @@ class MonitorRestartTest(unittest.TestCase):
         with self.assertRaises(KeyboardInterrupt):
             self.run_with([KeyboardInterrupt()])
         self.assertEqual(self.calls, 1)
+
+
+class StopProcessTest(unittest.TestCase):
+    """子プロセスを止める操作が拒否されても（終わりかけのときなど）、監視を止めない"""
+
+    DENIED = PermissionError(13, "アクセスが拒否されました。", None, 5, None)
+
+    def _proc(self, waits):
+        proc = mock.Mock(pid=123)
+        proc.poll.return_value = None
+        proc.terminate.side_effect = proc.kill.side_effect = self.DENIED
+        proc.wait.side_effect = waits
+        return proc
+
+    def test_denied_while_exiting(self):
+        proc = self._proc([0])
+        with mock.patch.object(children, "log") as log:
+            children.stop_process(proc, timeout=1)
+        proc.kill.assert_not_called()
+        log.assert_not_called()
+
+    def test_denied_and_never_exits(self):
+        proc = self._proc(subprocess.TimeoutExpired("x", 1))
+        with mock.patch.object(children, "log") as log:
+            children.stop_process(proc, timeout=1)
+        self.assertEqual(proc.wait.call_args_list, [mock.call(timeout=1)] * 2)  # いつまでも待たない
+        log.assert_called_once()
+
+    def test_stops_real_process(self):
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], creationflags=subprocess.CREATE_NO_WINDOW)
+        children.stop_process(proc)
+        self.assertIsNotNone(proc.poll())
 
 
 if __name__ == "__main__":

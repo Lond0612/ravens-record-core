@@ -47,15 +47,22 @@ def child_env(config: Config, **extra: str) -> dict[str, str]:
 
 
 def stop_process(proc: subprocess.Popen | None, timeout: float = 5) -> None:
-    """子プロセスが動いていれば止める（終わるまで待つ。終わらなければ強制終了）"""
+    """子プロセスが動いていれば止める（終わるまで待つ。終わらなければ強制終了）。止められなくても、例外は出さない"""
     if proc is None or proc.poll() is not None:
         return
-    proc.terminate()
-    try:
-        proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait()
+    denied = None
+    for stop in (proc.terminate, proc.kill):
+        try:
+            stop()
+        except PermissionError as e:
+            # ちょうど終わりかけのときは、止める操作が拒否されることがある。監視は止めず、自分で終わるのを待つ
+            denied = e
+        try:
+            proc.wait(timeout=timeout)
+            return
+        except subprocess.TimeoutExpired:
+            continue
+    log(f"[警告] 子プロセスを止められませんでした（PID {proc.pid}）。監視は続けます: {denied!r}")
 
 
 def run_score_detector(config: Config, output_path: str | None = None) -> subprocess.Popen | None:
