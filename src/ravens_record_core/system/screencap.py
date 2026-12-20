@@ -617,7 +617,11 @@ def grab_client(hwnd) -> Optional[np.ndarray]:
         if not _idle_watch_started:
             _idle_watch_started = True
             threading.Thread(target=_close_idle_dxgi, name="rrc-dxgi-idle", daemon=True).start()
-        return _shared_source.grab(hwnd)
+        try:
+            return _shared_source.grab(hwnd)
+        except PermissionError:
+            # ロック画面などで撮影を拒否されたときは、監視を止めず次のフレームを待つ。
+            return None
 
 
 def monitor_fallback_allowed(hwnd) -> bool:

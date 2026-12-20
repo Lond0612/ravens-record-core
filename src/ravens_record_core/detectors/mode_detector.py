@@ -285,7 +285,7 @@ def detect_current_screen_mode(target_exe: Optional[str] = None, monitor_index: 
                 monitor = sct.monitors[monitor_index] if monitor_index < len(sct.monitors) else sct.monitors[1]
                 roi_img = _grab_roi_from_monitor(sct, monitor, MODE_ROI_PERCENT)
                 source = "monitor_fallback"
-        except ScreenShotError as e:
+        except (ScreenShotError, PermissionError) as e:
             # UAC の確認・ロック画面などで、画面を撮れない間（読めなかったとして、次の回に読み直す）
             _debug_log(f"モニタ全体の撮影に失敗: {e!r}")
             return ModeResult(mode=None, raw_text="")

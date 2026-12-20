@@ -101,7 +101,11 @@ class Monitor:
             log("Ctrl+Cを受信したため監視を終了します。")
             self.stop_everything()
         except Exception as e:
-            log(f"[エラー] 予期しない例外が発生しました: {e!r}")
+            # 端末のパス・画面の内容を残さず、例外の発生箇所を診断できるようにする。
+            import traceback
+            frames = traceback.walk_tb(e.__traceback__)
+            locations = [f"{os.path.basename(frame.f_code.co_filename)}:{line}" for frame, line in frames]
+            log(f"[エラー] 予期しない例外が発生しました: {e!r}（{' → '.join(locations[-5:])}）")
             self.ctx.hooks.on_crash(e)
             self.stop_everything()
             raise

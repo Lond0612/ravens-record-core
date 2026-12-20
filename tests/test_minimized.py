@@ -31,6 +31,23 @@ class CaptureWhileMinimizedTest(unittest.TestCase):
             monitor.assert_not_called()
 
 
+    def test_access_denied_during_capture_does_not_stop_monitor(self):
+        from ravens_record_core.detectors import match_status_detector as ms
+        from ravens_record_core.detectors import mode_detector as md
+        from ravens_record_core.system import screencap
+
+        with mock.patch.object(screencap, "_shared_source") as source, mock.patch.object(screencap, "_idle_watch_started", True):
+            source.grab.side_effect = [PermissionError(), "next"]
+            self.assertIsNone(screencap.grab_client(123))
+            self.assertEqual(screencap.grab_client(123), "next")
+        with mock.patch.object(screencap, "monitor_fallback_allowed", return_value=True):
+            for module, detect in [(md, md.detect_current_screen_mode), (ms, ms.detect_current_match_status)]:
+                with mock.patch.object(module, "mss", side_effect=PermissionError()) as capture:
+                    self.assertEqual(detect(shot=(123, None)).raw_text, "")
+                    capture.assert_called_once()
+            with mock.patch.object(lsd, "find_target_window", return_value=None), mock.patch.object(lsd, "mss", side_effect=PermissionError()):
+                self.assertIsNone(lsd.capture_frame_with_fallback())
+
     def test_screenshot_error_is_treated_as_no_frame(self):
         # UAC の確認・ロック画面などで撮れないとき（BitBlt: アクセスが拒否されました）、例外で止まらない
         from mss.exception import ScreenShotError

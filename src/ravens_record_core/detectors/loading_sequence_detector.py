@@ -180,7 +180,7 @@ def capture_frame_with_fallback(target_exe: Optional[str] = None, monitor_index:
             monitor = sct.monitors[monitor_index] if monitor_index < len(sct.monitors) else sct.monitors[1]
             shot = sct.grab(monitor)
             return cv2.cvtColor(np.array(shot), cv2.COLOR_BGRA2BGR)
-    except ScreenShotError as e:
+    except (ScreenShotError, PermissionError) as e:
         # UAC の確認・ロック画面などで、画面を撮れない間（撮れなかったとして、呼び出し側が待つ）
         _debug_log(f"モニタ全体の撮影に失敗: {e!r}")
         return None
