@@ -474,6 +474,8 @@ class PreMatchSequenceDetector:
         self.collected_countdown_frames: list[np.ndarray] = []
         self._view_confirmed_at: Optional[float] = None  # 直前に Alpha / Beta の紹介を確定した時刻（時間での補いに使う）
         self._hud_streak = 0             # 対戦の画面が続けて見えた回数
+        self._clock_sample: Optional[tuple[float, int]] = None
+        self._clock_check_at = 0.0
         self._wait_frames = 0            # 暗転を待つ間に撮れた枚数（打ち切ったときの調査用）
         self._wait_min_brightness = 255.0
         self._wait_since: Optional[float] = None
@@ -488,6 +490,8 @@ class PreMatchSequenceDetector:
         self.collected_countdown_frames = []
         self._view_confirmed_at = None
         self._hud_streak = 0
+        self._clock_sample = None
+        self._clock_check_at = 0.0
         self._wait_frames = 0
         self._wait_min_brightness = 255.0
         self._wait_since = None
@@ -513,6 +517,30 @@ class PreMatchSequenceDetector:
         self._streak, self._streak_since = 0, None
         self._countdown_since = None
         _log(message)
+
+    def _check_clock(self, frame: np.ndarray, now: float) -> None:
+        """2 回目の暗転と陣営の縦棒を見逃した場合だけ、時計と両方の AP 枠で対戦画面を確かめる。"""
+        if now < self._clock_check_at:
+            return
+        self._clock_check_at = now + 0.25
+        from ravens_record_core.detectors import single_hud, team_hud
+
+        f = team_hud.to_1080(frame)
+        remaining = single_hud.read_timer(f)
+        bars = single_hud.read_bars(f) if remaining else None
+        if not bars or any(bars[side]["ap"] is None for side in ("own", "opp")):
+            self._clock_sample = None
+            return
+        previous = self._clock_sample
+        self._clock_sample = (now, remaining)
+        if previous is None or now - previous[0] > 1.5:
+            return
+        if remaining == previous[1] == 120 and all(bars[side]["ap"] >= 99 for side in ("own", "opp")):
+            self._start_countdown(now, frame, "[試合前シーケンス] 残り2分の時計と両側のAPからカウントダウンを確認しました。")
+        elif previous[1] - remaining == 1:
+            # 対戦中の映像でマップを推測せず、スコアの監視へ進む。
+            self.state = PreMatchSequenceState.TIMEOUT
+            _log("[試合前シーケンス] 残り時間が動いているため、暗転待ちを終了します。")
 
     def _wait_stats(self, now: float) -> str:
         """暗転を待つ間の様子（打ち切ったときにログに残す。暗転を撮り逃したのか、暗転が来なかったのかの手がかり）"""
@@ -554,6 +582,9 @@ class PreMatchSequenceDetector:
             if not is_dark and self._hud_seen(img_bgr):
                 self._start_countdown(now, img_bgr, f"[試合前シーケンス] 暗転を撮れないまま、対戦の画面（上の見出し）が出たため、"
                                                     f"カウントダウンフレームを収集します（状態={self.state.name}、{self._wait_stats(now)}）。")
+
+            elif not is_dark and self.state == PreMatchSequenceState.WAITING_DARK_2:
+                self._check_clock(img_bgr, now)
 
         # タイムアウト計測開始（最初の step 呼び出し時）
         if self._start_time is None:

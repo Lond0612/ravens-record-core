@@ -30,6 +30,7 @@ def wait_for_map_detection(ctx: MonitorContext) -> MapDetectionSession | None:
 
     session = MapDetectionSession(timeout_sec=MAP_DETECTION_TIMEOUT_SEC)
     last_state_log = 0.0
+    started = time.monotonic()
 
     while True:
         # AC6プロセス生存確認
@@ -39,6 +40,11 @@ def wait_for_map_detection(ctx: MonitorContext) -> MapDetectionSession | None:
 
         frame = capture_frame_with_fallback(ctx.trigger_exe)
         if frame is None:
+            # step() に画像が一度も届かない間も、マップ待ちで監視全体を止めない。
+            if time.monotonic() - started >= MAP_DETECTION_TIMEOUT_SEC:
+                log("[マップ判定] 撮影できないまま制限時間に達しました。スコア監視へ進みます。")
+                ctx.hooks.on_issue(ISSUE_MAP_TIMEOUT)
+                return None
             time.sleep(MAP_DETECTION_POLL_INTERVAL_SEC)
             continue
 

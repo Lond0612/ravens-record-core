@@ -137,6 +137,31 @@ class PreMatchDarkTests(unittest.TestCase):
         self.assertEqual(states, ["WAITING_DARK_1", "WAITING_INITIAL_BETA", "WAITING_DARK_2", "COLLECTING_COUNTDOWN", "COMPLETE"])
         self.assertGreaterEqual(len(d.collected_countdown_frames), 3)
 
+    def test_clock_and_ap_when_second_dark_and_side_bar_are_missing(self):
+        from ravens_record_core.detectors import single_hud
+
+        for times, ap, expected in [([120, 120], 100, "COLLECTING_COUNTDOWN"),
+                                    ([117, 116], 80, "TIMEOUT"),
+                                    ([120, 120], None, "WAITING_DARK_2"),
+                                    ([117, 117], 100, "WAITING_DARK_2")]:
+            d = lsd.PreMatchSequenceDetector()
+            d.state = lsd.PreMatchSequenceState.WAITING_DARK_2
+            d._view_confirmed_at = 0.0
+            bars = {"own": {"ap": 100}, "opp": {"ap": ap}}
+            with mock.patch.object(single_hud, "read_timer", side_effect=times), mock.patch.object(single_hud, "read_bars", return_value=bars):
+                self.assertEqual(d.step(BRIGHT, 1.0).state.name, "WAITING_DARK_2")
+                self.assertEqual(d.step(BRIGHT, 1.5).state.name, expected)
+
+    def test_no_frames_cannot_block_score_monitor_forever(self):
+        from ravens_record_core.monitor import map_detection as md
+
+        ctx = mock.Mock()
+        with (mock.patch.object(md, "MapDetectionSession"), mock.patch.object(md, "is_process_running", return_value=True),
+              mock.patch.object(md, "capture_frame_with_fallback", return_value=None),
+              mock.patch.object(md.time, "monotonic", side_effect=[0, 91]), mock.patch.object(md, "log")):
+            self.assertIsNone(md.wait_for_map_detection(ctx))
+        ctx.hooks.on_issue.assert_called_once_with(md.ISSUE_MAP_TIMEOUT)
+
     def test_waiting_for_dark(self):
         d = lsd.PreMatchSequenceDetector()
         self.assertFalse(d.waiting_for_dark)
