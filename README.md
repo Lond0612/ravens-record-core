@@ -24,19 +24,21 @@
   - S ランクなら、対戦前・対戦後のレートを読む
   - プレイヤー名・試合の ID は読みません
 - **画面の種類**: いまシングル / チーム戦のどちらの画面にいるかを、フック `on_screen_mode` で知らせる
+- **試合の流れ（シングル）**: ラウンドごとに、両者の AP・衝撃値と自分の EN の推移、スタッガー・パルスアーマー・ターミナルアーマーの時刻をまとめる
 - **カスタムマッチ（シングル）**
   - ルーム画面の設定（対戦形式・制限時間・メンバー交代方式・マップ）を読む
   - 自分が出た対戦はスコアを、観戦した対戦は ALPHA / BETA のラウンド数を記録する
   - プレイヤー名などの個人の情報は読みません
+- **カスタムマッチ（チーム）**
+  - 自分が出た対戦も観戦した対戦も、両チームのポイント・マップ・試合の流れを記録する（観戦は ALPHA / BETA で記録）
 - **ログ**
   - 判定の経過を JSON Lines（1 行 1 件の JSON）で出す
   - 試合が終わるたびに、結果を 1 つの JSON ファイルに保存する
-
-チームのカスタムマッチは記録しません。
+- **映像の取り方（Beta）**: ゲームのウィンドウのほかに、OBS のソース（OBS WebSocket v5）と映像デバイス（キャプチャーボード）からも読める（`Config` で指定。下の「使い方（Python）」）
 
 ### 必要なもの
 
-- Windows 10 / 11
+- Windows 10 / 11（Windows 以外では、OBS のソースからの読み取りだけを想定しています。試験中）
 - Python 3.15 以上（[uv](https://docs.astral.sh/uv/) を推奨）
 - [Tesseract OCR](https://github.com/UB-Mannheim/tesseract/wiki)（言語データ `eng`・`jpn`・`kor` を入れる）
 - ゲームの画面モードは **ボーダーレス** がおすすめです。フルスクリーンでも記録できますが、試合中に別の画面に切り替えるとゲームが最小化され、その間は画面を読めません
@@ -60,7 +62,7 @@ uv run python -m ravens_record_core --log-file events.jsonl
 | `--json` | 標準出力のログを JSON Lines にする |
 | `--tesseract-dir DIR` | `tesseract.exe` のあるフォルダ（指定しなければ PATH などから探す） |
 | `--no-custom` | カスタムマッチを記録しない |
-| `--no-team` | チーム戦を記録しない |
+| `--no-team` | ランクマッチのチーム戦を記録しない |
 | `--trigger-exe NAME` | 監視するゲームの実行ファイル名（テスト用） |
 
 ### 使い方（Python）
@@ -83,6 +85,9 @@ Recorder(Config(data_dir=Path("my-logs")), MyHooks()).run()
 ```
 
 - `Config` … 監視対象・保存先・Tesseract の場所など（`config.py`）
+- 別の映像から読むとき（Beta）は、`Config` にどちらかを指定します。映像には、ゲームの画面が 16:9 で全体に映っている必要があります
+  - OBS のソース: `obs_source_name`（ほかに `obs_host`・`obs_port`・`obs_password`。既定は `127.0.0.1:4455`。OBS の WebSocket サーバーをオンにしておく）
+  - 映像デバイス: `video_device_name` または `video_device_index`
 - `Hooks` … 記録の途中に処理を差し込むところ。必要なメソッドだけ上書きします（`hooks.py`）。
   差し込んだ処理が例外を投げても、記録は止まりません
 - 状態の変化やイベントは、`ravens_record_core.logger.add_sink(関数)` で受け取れます
@@ -115,11 +120,14 @@ Recorder(Config(data_dir=Path("my-logs")), MyHooks()).run()
 | 段階 | 主なファイル |
 |---|---|
 | 画面の撮影（DXGI / PrintWindow / mss） | `system/screencap.py` |
+| OBS のソース・映像デバイスからの読み取り | `system/videodevice.py`・`system/obsws.py` |
 | 見出し（SINGLE / TEAM / CUSTOM MATCH）・「マッチングしています」の読み取り | `detectors/mode_detector.py`・`detectors/match_status_detector.py`・`ocr/` |
 | ロード画面の終わり（別プロセス） | `detectors/loading_sequence_detector.py`・`detectors/loading_screen_watcher.py` |
 | マップの判定（色のヒストグラムの照合） | `detectors/map_detector.py`・`data/labels_pool.json` |
 | スコア・勝敗（別プロセス） | `detectors/score_detector.py`・`detectors/match_end.py` |
 | チーム戦（リザルト・試合中の表示・試合の流れ） | `monitor/team.py`・`detectors/team_match.py`・`detectors/team_hud.py`・`detectors/team_timeline.py` |
+| シングルの試合の流れ | `detectors/single_flow.py`・`detectors/single_hud.py`・`detectors/en_gauge.py` |
+| カスタムマッチ（シングル・チーム） | `monitor/custom.py`・`monitor/custom_team.py`・`detectors/custom_match.py` |
 | レート | `detectors/rate_detector.py`・`ocr/rate_digits.py` |
 | 全体の流れ | `monitor/loop.py` |
 
@@ -164,14 +172,15 @@ It never touches the game's memory or files. It only captures the game window an
 - **Ranked matches (team, 3v3)**: reads the result, both teams' points, your side and points, and the map from the result screen (your place in the team is not recorded). From the in-match HUD it builds the match flow (points over time, kills, deaths, priority target) and a summary (team kills and deaths, your deaths, your slot). Reads the rating in S rank. It never reads player names or the match ID.
 - **Screen mode**: tells you whether you are on the single or team screens through the `on_screen_mode` hook.
 - **Ranked matches (single)**: detects the match start in the lobby. It then confirms the end of the loading screen, identifies the map from the pre-match intro, and decides the final score and result. It also reads the rating (and S-rank place) before and after the match.
+- **Match flow (single)**: per round, the AP and impact gauges of both sides, your EN, and the times of staggers, Pulse Armor and Terminal Armor.
+- **Custom matches (team)**: records both teams' points, the map and the match flow, for matches you play and matches you spectate (as ALPHA / BETA).
 - **Custom matches (single)**: reads the room settings (format, time limit, swap mode, map). It records your own matches (score) and spectated matches (ALPHA / BETA rounds). It never reads player names.
 - **Logs**: writes progress events as JSON Lines, and saves one JSON file per finished match.
-
-Team custom matches are not recorded.
+- **Video sources (beta)**: besides the game window, it can read from an OBS source (OBS WebSocket v5) or a video device (capture card). Set them in `Config`: `obs_source_name` (with `obs_host`, `obs_port`, `obs_password`) or `video_device_name` / `video_device_index`. The video must show the whole game screen in 16:9.
 
 ### Requirements
 
-- Windows 10 / 11
+- Windows 10 / 11 (on other systems only reading from an OBS source is intended; experimental)
 - Python 3.15+ ([uv](https://docs.astral.sh/uv/) recommended)
 - [Tesseract OCR](https://github.com/UB-Mannheim/tesseract/wiki) with the `eng`, `jpn` and `kor` language data
 - **Borderless** mode is recommended. Fullscreen also works, but if you switch to another window during a match the game is minimized and cannot be read while minimized.
