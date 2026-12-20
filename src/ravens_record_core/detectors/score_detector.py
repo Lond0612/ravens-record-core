@@ -31,6 +31,7 @@ from typing import Optional
 import cv2
 import mss
 import numpy as np
+from mss.exception import ScreenShotError
 
 from ravens_record_core import logger, paths
 from ravens_record_core.detectors import match_end
@@ -521,6 +522,16 @@ class SingleFlowRecorder:
             return None
 
 
+def _monitor_frame(sct, region):
+    """画面取得が一時的に拒否された回は、もう一方の撮影を使う。"""
+    left, top, width, height = region
+    try:
+        shot = sct.grab({"left": left, "top": top, "width": width, "height": height})
+    except (ScreenShotError, PermissionError):
+        return None
+    return screencap.hud_area(cv2.cvtColor(np.array(shot), cv2.COLOR_BGRA2BGR))[0]
+
+
 def main(argv: list[str] | None = None) -> None:
     from ravens_record_core.system import lowload
     lowload.apply()  # 子プロセスとして起動されたとき、自分にも負荷を下げる設定をする
@@ -645,12 +656,16 @@ def main(argv: list[str] | None = None) -> None:
 
                     # DXGI で画面の更新が届いている間（または映像デバイス入力時）は、mss の撮影を省く
                     skip_mss = device_mode or (frame2 is not None and source.backend == "dxgi" and dxgi_fresh.update(frame2, loop_start))
-                    if skip_mss:
+                    frame = None if skip_mss else _monitor_frame(sct, region)
+                    if frame is None:
+                        if frame2 is None:
+                            # 両方撮れないときも、子プロセスと確定済みスコアを維持する。
+                            time.sleep(POLL_INTERVAL_SEC)
+                            continue
+                        skip_mss = True
                         frame = frame2
                         box_metrics = metrics2
                     else:
-                        img = np.array(sct.grab({"left": left, "top": top, "width": width, "height": height}))
-                        frame, _ = screencap.hud_area(cv2.cvtColor(img, cv2.COLOR_BGRA2BGR))
                         box_metrics = judge_boxes(
                             frame, frame.shape[1], frame.shape[0], pending_states, stable_counters, current_scores,
                             weak=weak_lit, now=loop_start,

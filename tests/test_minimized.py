@@ -31,6 +31,17 @@ class CaptureWhileMinimizedTest(unittest.TestCase):
             monitor.assert_not_called()
 
 
+    def test_score_capture_resumes_after_transient_errors(self):
+        import numpy as np
+        from mss.exception import ScreenShotError
+
+        sct = mock.Mock()
+        region = (0, 0, 320, 180)
+        sct.grab.side_effect = [PermissionError(), ScreenShotError("denied"), np.full((180, 320, 4), 80, np.uint8)]
+        self.assertIsNone(sd._monitor_frame(sct, region))
+        self.assertIsNone(sd._monitor_frame(sct, region))
+        self.assertEqual(sd._monitor_frame(sct, region).shape, (180, 320, 3))
+
     def test_access_denied_during_capture_does_not_stop_monitor(self):
         from ravens_record_core.detectors import match_status_detector as ms
         from ravens_record_core.detectors import mode_detector as md
