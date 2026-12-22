@@ -28,7 +28,7 @@ from mss.exception import ScreenShotError
 
 from ravens_record_core import logger, paths
 from ravens_record_core.ocr import ocr_shapes
-from ravens_record_core.system import gamewindow, screencap, tesseract_setup, videodevice
+from ravens_record_core.system import gamewindow, perf, screencap, tesseract_setup, videodevice
 from ravens_record_core.system.win32_compat import win32gui, win32ui, windll
 
 # 画面右上のマッチング状態表示ROI（AC6ウィンドウのクライアント領域に対する相対座標 %）
@@ -194,7 +194,7 @@ def _grab_roi_from_monitor(sct: mss, monitor: dict, roi_percent: dict) -> np.nda
     top = monitor["top"] + int(mon_h * roi_percent["top"])
     width = int(mon_w * roi_percent["width"])
     height = int(mon_h * roi_percent["height"])
-    shot = sct.grab({"left": left, "top": top, "width": width, "height": height})
+    shot = perf.measure("mss", sct.grab, {"left": left, "top": top, "width": width, "height": height})
     return cv2.cvtColor(np.array(shot), cv2.COLOR_BGRA2BGR)
 
 
@@ -259,7 +259,7 @@ def detect_status(img_bgr: np.ndarray) -> StatusResult:
         return StatusResult(status=None, raw_text="")  # 文字が無い（読んでも何も出ない）
     config = "--psm 7"
     tesseract_setup.ensure()
-    raw_text = pytesseract.image_to_string(processed, lang=_ocr_langs, config=config).strip()
+    raw_text = perf.measure("status", pytesseract.image_to_string, processed, lang=_ocr_langs, config=config).strip()
 
     status = _match_status(raw_text)
     return StatusResult(status=status, raw_text=raw_text)

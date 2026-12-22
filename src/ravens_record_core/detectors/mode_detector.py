@@ -27,7 +27,7 @@ from mss.exception import ScreenShotError
 
 from ravens_record_core import logger, paths
 from ravens_record_core.ocr import ocr_shapes
-from ravens_record_core.system import gamewindow, screencap, tesseract_setup, videodevice
+from ravens_record_core.system import gamewindow, perf, screencap, tesseract_setup, videodevice
 from ravens_record_core.system.win32_compat import win32gui, win32ui, windll
 
 # 画面左上のモード表示ROI（AC6ウィンドウのクライアント領域に対する相対座標 %）
@@ -149,7 +149,7 @@ def _grab_roi_from_monitor(sct: mss, monitor: dict, roi_percent: dict) -> np.nda
     width = int(mon_w * roi_percent["width"])
     height = int(mon_h * roi_percent["height"])
 
-    shot = sct.grab({"left": left, "top": top, "width": width, "height": height})
+    shot = perf.measure("mss", sct.grab, {"left": left, "top": top, "width": width, "height": height})
     img = np.array(shot)  # BGRA
     return cv2.cvtColor(img, cv2.COLOR_BGRA2BGR)
 
@@ -210,7 +210,7 @@ def detect_mode(img_bgr: np.ndarray, in_match: bool = False) -> ModeResult:
 
     config = "--psm 6 -c tessedit_char_whitelist=RANKMATCH:SINGLETEAM "
     tesseract_setup.ensure()
-    raw_text = pytesseract.image_to_string(processed, config=config).strip()
+    raw_text = perf.measure("mode", pytesseract.image_to_string, processed, config=config).strip()
     text_upper = raw_text.upper()
 
     # SINGLE は「RANK MATCH: SINGLE」の見出しのときだけ（RANK の一部「ANK」も読めていること）。
@@ -220,7 +220,7 @@ def detect_mode(img_bgr: np.ndarray, in_match: bool = False) -> ModeResult:
     elif re.search(r"SINGL", text_upper) and _is_rank_match_heading(text_upper):
         mode = "SINGLE"
     else:
-        raw_text_fallback = pytesseract.image_to_string(processed, config="--psm 6").strip()
+        raw_text_fallback = perf.measure("mode", pytesseract.image_to_string, processed, config="--psm 6").strip()
         text_fb_upper = raw_text_fallback.upper()
         if "TEAM" in text_fb_upper:
             mode = "TEAM"

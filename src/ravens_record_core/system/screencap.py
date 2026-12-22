@@ -22,6 +22,7 @@ from typing import Optional
 import cv2
 import numpy as np
 
+from ravens_record_core.system import perf
 from ravens_record_core.system.win32_compat import WINFUNCTYPE, win32con, win32gui, win32ui, win_dll
 
 user32 = win_dll("user32", use_last_error=True)
@@ -499,7 +500,7 @@ class FrameSource:
         candidates = [n for n in self._order(st) if self._disabled_until.get(n, 0) <= now]
         for name in candidates:
             try:
-                img = self._grab_with(name, st)
+                img = perf.measure(name, self._grab_with, name, st)
             except Exception as e:
                 self._disable(name, repr(e))
                 continue

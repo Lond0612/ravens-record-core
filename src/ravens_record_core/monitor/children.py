@@ -41,6 +41,9 @@ def child_command(flag: str) -> list[str]:
 def child_env(config: Config, **extra: str) -> dict[str, str]:
     """子プロセスの環境変数（いまの環境変数 ← 設定 ← extra の順に上書きする。同じ名前があっても失敗しない）"""
     env = dict(os.environ)
+    from ravens_record_core.system import perf
+    if perf.counts.name:
+        env[perf._ENV] = perf.counts.name
     env.update(config.to_env())
     env.update(extra)
     return env

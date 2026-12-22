@@ -35,7 +35,7 @@ from mss.exception import ScreenShotError
 
 from ravens_record_core import logger, paths
 from ravens_record_core.detectors import match_end
-from ravens_record_core.system import aspect_probe, gamewindow, screencap, videodevice
+from ravens_record_core.system import aspect_probe, gamewindow, perf, screencap, videodevice
 from ravens_record_core.system.win32_compat import win32gui
 
 # 対象プロセスの実行ファイル名は Config.trigger_exe（paths.trigger_exe()）。
@@ -526,7 +526,7 @@ def _monitor_frame(sct, region):
     """画面取得が一時的に拒否された回は、もう一方の撮影を使う。"""
     left, top, width, height = region
     try:
-        shot = sct.grab({"left": left, "top": top, "width": width, "height": height})
+        shot = perf.measure("mss", sct.grab, {"left": left, "top": top, "width": width, "height": height})
     except (ScreenShotError, PermissionError):
         return None
     return screencap.hud_area(cv2.cvtColor(np.array(shot), cv2.COLOR_BGRA2BGR))[0]

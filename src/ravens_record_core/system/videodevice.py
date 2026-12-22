@@ -815,6 +815,11 @@ def is_available() -> bool:
 
 
 def grab_frame() -> Optional[np.ndarray]:
+    from ravens_record_core.system import perf
+    return perf.measure("device", _grab_frame)
+
+
+def _grab_frame() -> Optional[np.ndarray]:
     with _state_lock:
         src, rdr = _source, _reader
     if src is not None:

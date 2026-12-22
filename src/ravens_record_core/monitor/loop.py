@@ -34,7 +34,7 @@ from ravens_record_core.monitor.post_match import wait_for_post_match_and_close_
 from ravens_record_core.monitor.rate_reader import log_rate_failure, rate_detail
 from ravens_record_core.monitor.screen import screen_watcher, stop_screen_watcher
 from ravens_record_core.monitor.team import run_team_lobby
-from ravens_record_core.system import aspect_probe, gamewindow
+from ravens_record_core.system import aspect_probe, gamewindow, perf
 
 # AC6プロセス起動チェック・モード判定の監視間隔（秒）
 CHECK_INTERVAL_SEC = 5.0
@@ -58,6 +58,7 @@ class Monitor:
 
     def __init__(self, ctx: MonitorContext) -> None:
         self.ctx = ctx
+        self._perf = perf.Reporter(log)
         self.target_name = ctx.config.target_name
         self.match_session: MatchSession | None = None
         self.detector_process: subprocess.Popen | None = None  # スコアの監視（ScoreDetector）
@@ -115,6 +116,7 @@ class Monitor:
         ctx = self.ctx
         if not ctx.is_ready():
             # 記録を進めてよくなるまでは、対戦を見つけても記録できないため、監視を進めない
+            self._perf.stop()
             self._discard_match()
             ctx.set_not_ready_status()
             return NOT_READY_INTERVAL_SEC
@@ -125,9 +127,11 @@ class Monitor:
 
         now = time.monotonic()
         if not is_process_running(ctx.trigger_exe):
+            self._perf.stop()
             self._on_game_not_running(now)
             return CHECK_INTERVAL_SEC
 
+        self._perf.start()
         if ctx.current_status() in (None, "waiting_ac6") or ctx.current_status() == _not_ready_state(ctx):
             ctx.set_status("ac6_detected", "AC6を検出しました。ロビー画面を待機中です", "status.ac6Detected")
 
@@ -211,6 +215,7 @@ class Monitor:
 
     def stop_everything(self) -> None:
         """子プロセスと画面の見張りを止める（何度呼んでもよい。別のスレッドからも呼べる）"""
+        self._perf.stop()
         self.stop_score_detector()
         stop_custom_score_detector(self.ctx)
         stop_loading_watcher(self.ctx)

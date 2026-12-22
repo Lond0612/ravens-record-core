@@ -41,7 +41,7 @@ from mss import mss
 from mss.exception import ScreenShotError
 
 from ravens_record_core import logger, paths
-from ravens_record_core.system import gamewindow, screencap, videodevice
+from ravens_record_core.system import gamewindow, perf, screencap, videodevice
 from ravens_record_core.system.win32_compat import win32gui, win32ui, windll
 
 PW_RENDERFULLCONTENT = 2
@@ -178,7 +178,7 @@ def capture_frame_with_fallback(target_exe: Optional[str] = None, monitor_index:
     try:
         with mss() as sct:
             monitor = sct.monitors[monitor_index] if monitor_index < len(sct.monitors) else sct.monitors[1]
-            shot = sct.grab(monitor)
+            shot = perf.measure("mss", sct.grab, monitor)
             return cv2.cvtColor(np.array(shot), cv2.COLOR_BGRA2BGR)
     except (ScreenShotError, PermissionError) as e:
         # UAC の確認・ロック画面などで、画面を撮れない間（撮れなかったとして、呼び出し側が待つ）
