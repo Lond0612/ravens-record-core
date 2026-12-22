@@ -189,6 +189,9 @@ def _text_ratio(processed: np.ndarray) -> float:
     return float((processed < 128).mean()) if processed.size else 0.0
 
 
+_idle_ocr = perf.IdleOcrGate("mode")
+
+
 def detect_mode(img_bgr: np.ndarray, in_match: bool = False) -> ModeResult:
     """ROI画像からSINGLE/TEAMを判定する。先に見出しの形をテンプレートと照らし合わせ（ocr_shapes）、読めなければ Tesseract で読む。
 
@@ -207,6 +210,8 @@ def detect_mode(img_bgr: np.ndarray, in_match: bool = False) -> ModeResult:
         if ratio > IN_MATCH_TEXT_MAX_RATIO or now - _last_in_match_ocr < IN_MATCH_OCR_INTERVAL_SEC:
             return ModeResult(mode=None, raw_text="")
         _last_in_match_ocr = now
+    elif not _idle_ocr.allow():
+        return ModeResult(mode=None, raw_text="")
 
     config = "--psm 6 -c tessedit_char_whitelist=RANKMATCH:SINGLETEAM "
     tesseract_setup.ensure()
@@ -237,6 +242,8 @@ def detect_mode(img_bgr: np.ndarray, in_match: bool = False) -> ModeResult:
             if not raw_text:
                 raw_text = raw_text_fallback
 
+    if mode is not None and not in_match:
+        _idle_ocr.unlimit()
     return ModeResult(mode=mode, raw_text=raw_text)
 
 

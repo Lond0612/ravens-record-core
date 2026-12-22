@@ -120,3 +120,27 @@ class Reporter:
         if self._stop is not None:
             self._stop.set()
             self._stop = None
+
+
+class IdleOcrGate:
+    """待機中に形で読めなかったときの再試行。監視本体と画面の見張りで共有する。"""
+
+    def __init__(self, kind):
+        self.kind = kind
+        self._last = None
+        self._unlimited = False
+        self._lock = threading.Lock()
+
+    def allow(self, likely=False):
+        with self._lock:
+            now = time.monotonic()
+            if (TEST != "ocr_always" and not self._unlimited and not likely
+                    and self._last is not None and now - self._last < 3.0):
+                counts.add(self.kind)
+                return False
+            self._last = now
+            return True
+
+    def unlimit(self):
+        with self._lock:
+            self._unlimited = True

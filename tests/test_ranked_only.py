@@ -227,6 +227,13 @@ def render_heading(text):
 
 
 class ModeHeadingTests(unittest.TestCase):
+    def setUp(self):
+        from ravens_record_core.detectors import mode_detector as detector
+        from ravens_record_core.system import perf
+
+        self.enterContext(mock.patch.object(detector, "_idle_ocr", perf.IdleOcrGate("mode")))
+        self.enterContext(mock.patch.object(detector, "_last_in_match_ocr", 0.0))
+
     def test_real_rank_match_screenshot_is_single(self):
         path = ROOT / "rankdata" / "match.jpg"
         if not path.exists():

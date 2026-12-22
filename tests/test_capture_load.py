@@ -60,8 +60,12 @@ class InMatchModeOcrTests(unittest.TestCase):
 
     def setUp(self):
         from ravens_record_core.detectors import mode_detector
+        from ravens_record_core.system import perf
+
+        self.enterContext(mock.patch.object(mode_detector, "_idle_ocr", perf.IdleOcrGate("mode")))
+        self.enterContext(mock.patch.object(mode_detector, "_last_in_match_ocr", 0.0))
+
         self.md = mode_detector
-        self.md._last_in_match_ocr = 0.0
         self.shape = mock.patch.object(mode_detector.ocr_shapes, "read", return_value=None)
         self.shape.start()
         self.ocr = mock.patch.object(mode_detector.pytesseract, "image_to_string", return_value="")
@@ -95,7 +99,7 @@ class InMatchModeOcrTests(unittest.TestCase):
         self.assertGreater(first, 0)
         self.md.detect_mode(img, in_match=True)  # 間を空けずに読もうとしても読まない
         self.assertEqual(self.calls.call_count, first)
-        self.md.detect_mode(img)  # 試合中でなければ、毎回読む
+        self.md.detect_mode(img)  # 試合中の制限は待機中の初回に影響しない
         self.assertGreater(self.calls.call_count, first)
 
 
@@ -122,8 +126,9 @@ class LowLoadTests(unittest.TestCase):
         self.assertTrue(watch.note(230.0, 2.5))     # 60 秒の間に 2 回
 
     def test_boost_sets_normal_priority_once(self):
-        from ravens_record_core.system import lowload
         import os
+
+        from ravens_record_core.system import lowload
         with mock.patch.dict(lowload._state, {"boosted": False}), mock.patch.dict(os.environ, {}, clear=False),                 mock.patch("psutil.Process") as proc:
             lowload.boost("test")
             lowload.boost("test")

@@ -282,6 +282,12 @@ class WindowSearchTest(unittest.TestCase):
 
 
 class StatusTesseractGuardTest(unittest.TestCase):
+    def setUp(self):
+        from ravens_record_core.detectors import match_status_detector as detector
+        from ravens_record_core.system import perf
+
+        self.enterContext(mock.patch.object(detector, "_idle_ocr", perf.IdleOcrGate("status")))
+
     def test_dark_roi_does_not_start_tesseract(self):
         roi = np.zeros((54, 1113, 3), np.uint8)
         with mock.patch.object(ms.ocr_shapes, "read", return_value=None), \

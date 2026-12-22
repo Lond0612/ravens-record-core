@@ -242,6 +242,16 @@ def _text_ratio(processed: np.ndarray) -> float:
     return float((processed < 128).mean()) if processed.size else 0.0
 
 
+_idle_ocr = perf.IdleOcrGate("status")
+
+
+def _likely_band(img_bgr: np.ndarray) -> bool:
+    # 読み取り失敗の報告に使う band_visible とは別に、彩度が低い帯も拾う。
+    hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv, (12, 25, 50), (45, 255, 255))
+    return cv2.countNonZero(mask) >= mask.size * 0.005
+
+
 def detect_status(img_bgr: np.ndarray) -> StatusResult:
     """ROI画像からマッチング状態を判定する。
 
@@ -252,16 +262,21 @@ def detect_status(img_bgr: np.ndarray) -> StatusResult:
     shape = ocr_shapes.read("status", img_bgr)
     if shape is not None:
         return StatusResult(status=shape, raw_text=f"[形] {shape}")
-    if _ocr_langs is None:
-        _ocr_langs = _pick_ocr_langs()
     processed = _preprocess_for_ocr(img_bgr)
     if _text_ratio(processed) < STATUS_TEXT_MIN_RATIO:
         return StatusResult(status=None, raw_text="")  # 文字が無い（読んでも何も出ない）
+    likely = _likely_band(img_bgr)
+    if not _idle_ocr.allow(likely):
+        return StatusResult(status=None, raw_text="")
+    if _ocr_langs is None:
+        _ocr_langs = _pick_ocr_langs()
     config = "--psm 7"
     tesseract_setup.ensure()
     raw_text = perf.measure("status", pytesseract.image_to_string, processed, lang=_ocr_langs, config=config).strip()
 
     status = _match_status(raw_text)
+    if status is not None and not likely:
+        _idle_ocr.unlimit()
     return StatusResult(status=status, raw_text=raw_text)
 
 
