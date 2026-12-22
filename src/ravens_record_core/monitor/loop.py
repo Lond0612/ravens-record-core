@@ -13,7 +13,7 @@ import time
 
 from ravens_record_core import __version__
 from ravens_record_core.detectors.loading_sequence_detector import capture_frame_with_fallback
-from ravens_record_core.detectors.mode_detector import detect_current_screen_mode
+from ravens_record_core.detectors.mode_detector import detect_current_screen_mode, find_target_window
 from ravens_record_core.detectors.rate_detector import capture_stable_rate
 from ravens_record_core.hooks import VERDICT_ABORTED
 from ravens_record_core.match_session import MatchSession
@@ -34,7 +34,7 @@ from ravens_record_core.monitor.post_match import wait_for_post_match_and_close_
 from ravens_record_core.monitor.rate_reader import log_rate_failure, rate_detail
 from ravens_record_core.monitor.screen import screen_watcher, stop_screen_watcher
 from ravens_record_core.monitor.team import run_team_lobby
-from ravens_record_core.system import aspect_probe, gamewindow, perf
+from ravens_record_core.system import aspect_probe, gamewindow, perf, screencap
 
 # AC6プロセス起動チェック・モード判定の監視間隔（秒）
 CHECK_INTERVAL_SEC = 5.0
@@ -59,6 +59,8 @@ class Monitor:
     def __init__(self, ctx: MonitorContext) -> None:
         self.ctx = ctx
         self._perf = perf.Reporter(log)
+        self._held_dxgi = None
+        self._hold_error = False
         self.target_name = ctx.config.target_name
         self.match_session: MatchSession | None = None
         self.detector_process: subprocess.Popen | None = None  # スコアの監視（ScoreDetector）
@@ -89,6 +91,8 @@ class Monitor:
         ])
 
         # 画面の状態の見張り（別スレッド）。ロビー・マッチング中・カスタムマッチのルームにいる間だけ動かす
+        if perf.TEST in ("hold_only", "ocr_always"):
+            log(f"[負荷比較] RRC_PERF_TEST={perf.TEST}" + ("（撮影・記録なし）" if perf.TEST == "hold_only" else ""))
         self.ctx.stop_requested = stop_requested
         self.screen = screen_watcher(self.ctx)
 
@@ -111,12 +115,36 @@ class Monitor:
             self.stop_everything()
             raise
 
+    def _release_hold(self) -> None:
+        if self._held_dxgi is not None:
+            self._held_dxgi.close()
+            self._held_dxgi = None
+
+    def _hold_only(self) -> None:
+        # 比較専用。通常の FrameSource と共有せず、AcquireNextFrame も呼ばない。
+        try:
+            hwnd = find_target_window(self.ctx.trigger_exe)
+            state = screencap.window_state(hwnd) if hwnd else None
+            if not state or not state.monitor:
+                self._release_hold()
+                return
+            if self._held_dxgi is None or self._held_dxgi.hmonitor != state.monitor:
+                self._release_hold()
+                self._held_dxgi = screencap.DesktopDuplication(state.monitor)
+                log("[負荷比較] DXGI 保持開始")
+            self._hold_error = False
+        except Exception as exc:
+            if not self._hold_error:
+                log(f"[負荷比較] DXGI 保持失敗: {type(exc).__name__}")
+                self._hold_error = True
+
     def step(self) -> float:
         """監視ループの 1 周。戻り値は、次の周までに待つ秒数（0 なら待たない）"""
         ctx = self.ctx
         if not ctx.is_ready():
             # 記録を進めてよくなるまでは、対戦を見つけても記録できないため、監視を進めない
             self._perf.stop()
+            self._release_hold()
             self._discard_match()
             ctx.set_not_ready_status()
             return NOT_READY_INTERVAL_SEC
@@ -128,12 +156,18 @@ class Monitor:
         now = time.monotonic()
         if not is_process_running(ctx.trigger_exe):
             self._perf.stop()
+            self._release_hold()
             self._on_game_not_running(now)
             return CHECK_INTERVAL_SEC
 
         self._perf.start()
         if ctx.current_status() in (None, "waiting_ac6") or ctx.current_status() == _not_ready_state(ctx):
             ctx.set_status("ac6_detected", "AC6を検出しました。ロビー画面を待機中です", "status.ac6Detected")
+
+        if perf.TEST == "hold_only":
+            self.screen.set_active(False)
+            self._hold_only()
+            return CHECK_INTERVAL_SEC
 
         # --- Step 1: ModeDetector でランクマッチSINGLEを確認 ---
         # 試合中（スコアの監視が動いている間）は、見出しが無いのが普通なので、文字の読み取りを控えめにする（カクつき対策）
@@ -216,6 +250,7 @@ class Monitor:
     def stop_everything(self) -> None:
         """子プロセスと画面の見張りを止める（何度呼んでもよい。別のスレッドからも呼べる）"""
         self._perf.stop()
+        self._release_hold()
         self.stop_score_detector()
         stop_custom_score_detector(self.ctx)
         stop_loading_watcher(self.ctx)

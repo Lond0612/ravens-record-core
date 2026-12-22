@@ -38,3 +38,32 @@ class MetricsTests(unittest.TestCase):
             child.add("dxgi", 0.25)
             self.assertIn("dxgi=1/250.0/250.0", perf.summary())
             child.data.close()
+
+
+class HoldOnlyTests(unittest.TestCase):
+    def test_no_capture_and_release_on_exit(self):
+        from ravens_record_core.monitor import loop
+
+        ctx = Mock()
+        monitor = loop.Monitor(ctx)
+        monitor.screen = Mock()
+        monitor._perf = Mock()
+        self.enterContext(patch.object(perf, "TEST", "hold_only"))
+        self.enterContext(patch.object(loop, "log"))
+        running = self.enterContext(patch.object(loop, "is_process_running", return_value=True))
+        self.enterContext(patch.object(loop, "find_target_window", return_value=42))
+        state = self.enterContext(patch.object(loop.screencap, "window_state"))
+        state.return_value.monitor = 12
+        dxgi = self.enterContext(patch.object(loop.screencap, "DesktopDuplication"))
+        dxgi.return_value.hmonitor = 12
+        detect = self.enterContext(patch.object(loop, "detect_current_screen_mode"))
+        for _ in range(2):
+            self.assertEqual(monitor.step(), loop.CHECK_INTERVAL_SEC)
+        dxgi.assert_called_once_with(12)
+        dxgi.return_value.grab.assert_not_called()
+        detect.assert_not_called()
+        monitor.screen.set_active.assert_called_with(False)
+        running.return_value = False
+        with patch.object(monitor, "_on_game_not_running"):
+            monitor.step()
+        dxgi.return_value.close.assert_called_once()
