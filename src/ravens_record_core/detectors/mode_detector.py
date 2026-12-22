@@ -200,6 +200,8 @@ def detect_mode(img_bgr: np.ndarray, in_match: bool = False) -> ModeResult:
     global _last_in_match_ocr
     shape = ocr_shapes.read("mode", img_bgr)
     if shape is not None:
+        if not in_match:
+            _idle_ocr.limit()
         return ModeResult(mode=shape, raw_text=f"[形] {shape}")
     processed = _preprocess_for_ocr(img_bgr)
     ratio = _text_ratio(processed)

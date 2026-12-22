@@ -60,6 +60,7 @@ class Monitor:
         self.ctx = ctx
         self._perf = perf.Reporter(log)
         self._held_dxgi = None
+        self._hold_signature = None
         self._hold_error = False
         self.target_name = ctx.config.target_name
         self.match_session: MatchSession | None = None
@@ -117,20 +118,24 @@ class Monitor:
 
     def _release_hold(self) -> None:
         if self._held_dxgi is not None:
-            self._held_dxgi.close()
+            held = self._held_dxgi
             self._held_dxgi = None
+            self._hold_signature = None
+            held.close()
 
     def _hold_only(self) -> None:
         # 比較専用。通常の FrameSource と共有せず、AcquireNextFrame も呼ばない。
         try:
             hwnd = find_target_window(self.ctx.trigger_exe)
             state = screencap.window_state(hwnd) if hwnd else None
-            if not state or not state.monitor:
+            if not state or not state.monitor or not state.foreground or state.minimized:
                 self._release_hold()
                 return
-            if self._held_dxgi is None or self._held_dxgi.hmonitor != state.monitor:
+            signature = (state.monitor, state.client, state.mode)
+            if self._held_dxgi is None or self._hold_signature != signature:
                 self._release_hold()
                 self._held_dxgi = screencap.DesktopDuplication(state.monitor)
+                self._hold_signature = signature
                 log("[負荷比較] DXGI 保持開始")
             self._hold_error = False
         except Exception as exc:
@@ -249,12 +254,12 @@ class Monitor:
 
     def stop_everything(self) -> None:
         """子プロセスと画面の見張りを止める（何度呼んでもよい。別のスレッドからも呼べる）"""
-        self._perf.stop()
-        self._release_hold()
         self.stop_score_detector()
         stop_custom_score_detector(self.ctx)
         stop_loading_watcher(self.ctx)
         stop_screen_watcher(self.ctx)
+        self._perf.stop()
+        self._release_hold()
 
     def _discard_match(self) -> None:
         """スコアの監視を止め、進行中の試合があれば、スコアなしで閉じる"""

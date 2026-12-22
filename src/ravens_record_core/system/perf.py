@@ -30,14 +30,14 @@ class Counters:
                 self.name = name
                 self._mutex = mutex
                 self._event = win32event
-            except (ImportError, OSError, ValueError):
+            except Exception:  # pywintypes.error も含め、共有の失敗で監視を止めない
                 pass  # 共有できない環境はプロセス内だけ集計
 
-    def _acquire(self):
+    def _acquire(self, wait_ms):
         if not self.name:
-            return self.lock.acquire()
+            return self.lock.acquire(timeout=wait_ms / 1000)
         # 子が強制停止された場合もロックを引き継ぐ。計測のために撮影を待たせない。
-        return self._event.WaitForSingleObject(self._mutex, 1) in (0, 128)
+        return self._event.WaitForSingleObject(self._mutex, wait_ms) in (0, 128)
 
     def _release(self):
         if self.name:
@@ -46,7 +46,13 @@ class Counters:
             self.lock.release()
 
     def add(self, kind, elapsed=None):
-        if not self._acquire():
+        try:
+            self._add(kind, elapsed)
+        except Exception:
+            pass  # ロック取得・解放や共有領域の失敗はこの計測だけ捨て、撮影・OCRを続ける
+
+    def _add(self, kind, elapsed):
+        if not self._acquire(0):
             return
         try:
             offset = CATEGORIES.index(kind) * _ROW.size
@@ -62,7 +68,13 @@ class Counters:
             self._release()
 
     def take(self):
-        if not self._acquire():
+        try:
+            return self._take()
+        except Exception:
+            return None  # 読み出しに失敗しても次回の集計を続ける
+
+    def _take(self):
+        if not self._acquire(1):
             return None
         try:
             snapshot = self.data[:]
@@ -76,11 +88,17 @@ counts = Counters()
 
 
 def measure(kind, fn, *args, **kwargs):
-    start = time.perf_counter()
+    try:
+        start = time.perf_counter()
+    except Exception:
+        return fn(*args, **kwargs)  # 時計が使えなくても本処理は必ず1回実行する
     try:
         return fn(*args, **kwargs)
     finally:
-        counts.add(kind, time.perf_counter() - start)
+        try:
+            counts.add(kind, time.perf_counter() - start)
+        except Exception:
+            pass  # 計測の例外で本処理の戻り値や例外を上書きしない
 
 
 def summary():
@@ -107,8 +125,9 @@ class Reporter:
         if self._stop is not None:
             return
         counts.take()
-        self._stop = threading.Event()
-        threading.Thread(target=self._run, args=(self._stop,), daemon=True, name="rrc-perf").start()
+        stop = threading.Event()
+        self._stop = stop
+        threading.Thread(target=self._run, args=(stop,), daemon=True, name="rrc-perf").start()
 
     def _run(self, stop):
         while not stop.wait(INTERVAL):
@@ -117,9 +136,10 @@ class Reporter:
                 self.log(line)
 
     def stop(self):
-        if self._stop is not None:
-            self._stop.set()
-            self._stop = None
+        stop = self._stop
+        self._stop = None
+        if stop is not None:
+            stop.set()
 
 
 class IdleOcrGate:
@@ -140,6 +160,11 @@ class IdleOcrGate:
                 return False
             self._last = now
             return True
+
+    def limit(self):
+        # 前回のOCR時刻はそのままに、形で読める端末の一時的な解除を戻す。
+        with self._lock:
+            self._unlimited = False
 
     def unlimit(self):
         with self._lock:

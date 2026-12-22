@@ -69,3 +69,33 @@ class IdleOcrTests(unittest.TestCase):
         mode.ocr_shapes.read.return_value = "TEAM"
         self.assertEqual(mode.detect_mode(self.img).mode, "TEAM")
         self.assertEqual(self.ocr.call_count, 9)
+
+    def test_idle_shape_restores_limit_without_resetting_time(self):
+        self.ocr.return_value = "TEAM"
+        self.assertEqual(mode.detect_mode(self.img).mode, "TEAM")
+        self.clock.return_value = 1
+        with patch.object(mode.ocr_shapes, "read", return_value="TEAM"):
+            self.assertEqual(mode.detect_mode(self.img).mode, "TEAM")
+        self.ocr.return_value = ""
+        for t in range(1, 10):
+            self.clock.return_value = t
+            mode.detect_mode(self.img)
+            self.assertEqual(self.ocr.call_count, 1 + 2 * (t // 3))
+
+    def test_without_idle_shape_stays_unlimited_even_after_in_match_shape(self):
+        self.ocr.return_value = "TEAM"
+        mode.detect_mode(self.img)
+        with patch.object(mode.ocr_shapes, "read", return_value="TEAM"):
+            mode.detect_mode(self.img, in_match=True)
+        self.ocr.return_value = ""
+        for t in range(1, 6):
+            self.clock.return_value = t
+            mode.detect_mode(self.img)
+            self.assertEqual(self.ocr.call_count, 1 + 2 * t)
+
+    def test_in_match_ocr_does_not_unlock_idle(self):
+        self.clock.return_value = 100
+        mode.detect_mode(self.img)
+        self.ocr.return_value = "TEAM"
+        self.assertEqual(mode.detect_mode(self.img, in_match=True).mode, "TEAM")
+        self.assertIsNone(mode.detect_mode(self.img).mode)
