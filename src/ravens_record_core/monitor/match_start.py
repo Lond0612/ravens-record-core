@@ -25,7 +25,7 @@ STATUS_UNREADABLE_MIN_BAND_READS = 60
 # さらに、帯が出ているのに読めなかった回が STATUS_UNREADABLE_MIN_STREAK 回（約 1 秒ごと）以上続いたときだけ聞く（v2.2〜）。
 # マッチング中の帯は、マッチングしている間ずっと出ている。ロビーのほかの表示の黄色い画素が、ときどき帯と見分けられない
 # だけのときは続かない（2026-11: 新しく入れた人が、ロビーで 17 分、試合をせずにいただけで知らせていた）
-STATUS_UNREADABLE_MIN_STREAK = 20
+STATUS_UNREADABLE_MIN_STREAK = status_detector.BAND_STREAK_THRESHOLD
 
 # 以前は「RANK MATCH: SINGLE が 45 秒読めなければ待機をやめる」時間切れがあったが、マッチング中・チャット中などで
 # 見出しが読めない間に待機をやめ、そのまま試合に入ると記録されなかったため、なくした（2026-10）。

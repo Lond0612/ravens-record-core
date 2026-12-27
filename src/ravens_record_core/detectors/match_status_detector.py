@@ -93,6 +93,9 @@ _health: dict = {
     "recognized": 0,      # 状態を読めた回数
     "band_unread": 0,     # 帯（黄色い文字）が出ているのに、状態を読めなかった回数（status_unreadable は、これで判断する）
     "band_unread_streak_max": 0,  # 帯が出ているのに読めなかった回が、続いたいちばん長い回数（reset_band_streak から。status_unreadable）
+    "band_first": None,
+    "band_last": None,
+    "band_excluded": 0,
     "no_frame": 0,        # 画面を撮れなかった・最小化中の回数
     "last_frame": None,   # 最後に撮れたゲームの画面の大きさ（幅 x 高さ）と、黒い帯を除いたか
     "recent_raw": [],     # 最近の、読めなかったときの文字（重複を除いて 5 件まで）
@@ -102,13 +105,17 @@ _health: dict = {
 _ocr_langs: Optional[str] = None
 # 帯が出ているのに読めなかった回が続いた数。帯が出ていない回が BAND_STREAK_GAP 回までなら、続いているとみなす（帯の点滅など）
 BAND_STREAK_GAP = 2
+BAND_STREAK_THRESHOLD = 20
 _streak = {"n": 0, "gap": 0}
+_wait_started = time.monotonic()
 
 
 def reset_band_streak() -> None:
     """「読めなかった回が続いた数」を数え直す（ロビーで待ち始めるとき）"""
+    global _wait_started
+    _wait_started = time.monotonic()
     _streak["n"] = _streak["gap"] = 0
-    _health["band_unread_streak_max"] = 0
+    _health.update(band_unread_streak_max=0, band_first=None, band_last=None, band_excluded=0)
 
 
 def health_snapshot() -> dict:
@@ -284,7 +291,7 @@ def detect_status(img_bgr: np.ndarray) -> StatusResult:
 # 待つ間だけ True にする）。場所はログに書く（調べるときの手がかり）
 keep_unread_strips = False
 STRIP_INTERVAL_SEC = 120.0   # 残す間隔
-STRIP_KEEP = 5               # 残す枚数（古いものから消す）
+STRIP_KEEP = 5               # 初回と連続到達時の最新各 1 枚を優先して残す
 _last_strip_at: Optional[float] = None
 
 
@@ -293,45 +300,90 @@ def _strip_dir() -> Path:
     return paths.logs_dir() / "status_strips"
 
 
-def _keep_strip(roi_img: np.ndarray, raw_text: str, clock=time.monotonic) -> Optional[Path]:
+def _keep_strip(roi_img: np.ndarray, raw_text: str, clock=time.monotonic, priority: str = "") -> Optional[Path]:
     global _last_strip_at
     now = clock()
-    if _last_strip_at is not None and now - _last_strip_at < STRIP_INTERVAL_SEC:
+    if not priority and _last_strip_at is not None and now - _last_strip_at < STRIP_INTERVAL_SEC:
         return None
     _last_strip_at = now
     try:
         folder = _strip_dir()
         folder.mkdir(parents=True, exist_ok=True)
-        path = folder / f"status_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
+        path = folder / f"status_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}{priority}.png"
         ok, buf = cv2.imencode(".png", roi_img)  # cv2.imwrite は、パスに日本語などがあると書けない
         if not ok:
             return None
         path.write_bytes(buf.tobytes())
-        for old in sorted(folder.glob("status_*.png"))[:-STRIP_KEEP]:
+        paths = sorted(folder.glob("status_*.png"))
+        protected = {suffix: p for p in paths for suffix in ("_first", "_streak") if p.stem.endswith(suffix)}
+        removable = [p for p in paths if p not in protected.values()]
+        for old in removable[:max(0, len(paths) - STRIP_KEEP)]:
             old.unlink(missing_ok=True)
+            paths.remove(old)
     except Exception as e:
         _log(f"[状態の読み取り] [警告] 読めなかったときの帯を保存できませんでした: {e!r}")
         return None
-    strips = _health["strips"]
-    strips.append(str(path))
-    del strips[:-STRIP_KEEP]
+    _health["strips"] = [str(p) for p in paths]
     _log(f"[状態の読み取り] 「マッチングしています / 対戦を開始します」を読めなかったときの帯を残しました（送りません）: "
          f"{path} (raw='{raw_text[:40]}')")
     return path
 
 
-# 読み取りの範囲のうち、黄色い文字の画素がこの割合以上なら「帯が出ている」とみなす。
+# 読み取りの範囲のうち、黄色い文字の画素がこの割合以上なら帯の候補。
 # 見本（tests/fixtures/ocr/status）では、マッチング中 1.6〜1.8%・対戦開始 2.1〜3.4%。帯の出ていないロビーや
 # ほかの画面（2026-11 に status_unreadable になった端末の帯）は 0〜0.02%
 BAND_MIN_FRACTION = 0.005
 
 
-def band_visible(roi_img: Optional[np.ndarray]) -> bool:
-    """マッチングの状態の帯（黄色い文字）が出ているか。ロビーで放置しているだけの間は出ない"""
+def _has_text(labels: np.ndarray, components: np.ndarray) -> bool:
+    """明らかな線や空の枠だけを除く。文字の欠けや背景とのつながりは未読に残す。"""
+    thin = max(2, round(labels.shape[0] * 0.1))
+    previous = None
+    fragments = 0
+    for label, (x, y, w, h, area) in sorted(enumerate(components.tolist(), 1), key=lambda item: item[1][0]):
+        # 大きな枠は、内側に別の文字があっても枠自体は文字候補にしない。
+        if min(w, h) > 2 * thin:
+            box = labels[y:y + h, x:x + w] == label
+            if (box[:thin].any(axis=0).all() and box[-thin:].any(axis=0).all()
+                    and box[:, :thin].any(axis=1).all() and box[:, -thin:].any(axis=1).all()
+                    and not box[thin:-thin, thin:-thin].any()):
+                continue
+        # 短い縦線も、近くに同じ高さで並んでいれば文字の一部として残す。
+        if thin <= h < labels.shape[0] * 0.8 and w <= 3 * h:
+            if previous is not None:
+                right, top, bottom = previous
+                overlap = min(bottom, y + h) - max(top, y)
+                if 0 <= x - right <= labels.shape[0] and overlap >= min(h, bottom - top) / 2:
+                    return True
+            previous = (x + w, y, y + h)
+        if min(w, h) <= thin and max(w, h) >= 6 * min(w, h):
+            continue
+        fragments += area
+    # 線や枠を除いても細かい破片が多い場合は、文字が崩れている可能性がある。
+    return fragments >= labels.size * BAND_MIN_FRACTION / 4
+
+
+def _band_candidate(roi_img: Optional[np.ndarray]) -> Optional[dict]:
     if roi_img is None or roi_img.size == 0 or roi_img.ndim != 3:
-        return False
+        return None
     mask, _ = ocr_shapes.status_mask(roi_img)
-    return float(mask.mean()) >= BAND_MIN_FRACTION
+    fraction = float(mask.mean())
+    if fraction < BAND_MIN_FRACTION:
+        return None
+    binary = mask.astype(np.uint8)
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(binary)
+    return {
+        "fraction": round(fraction, 6),
+        "xywh": cv2.boundingRect(binary),
+        "components": len(stats) - 1,
+        "visible": _has_text(labels, stats[1:]),
+    }
+
+
+def band_visible(roi_img: Optional[np.ndarray]) -> bool:
+    """マッチングの状態の帯（黄色い文字）が出ているか。"""
+    candidate = _band_candidate(roi_img)
+    return candidate is not None and candidate["visible"]
 
 
 def _note_read(roi_img: np.ndarray, result: StatusResult) -> None:
@@ -341,11 +393,25 @@ def _note_read(roi_img: np.ndarray, result: StatusResult) -> None:
         _health["recognized"] += 1
         _streak["n"] = _streak["gap"] = 0
         return
-    if band_visible(roi_img):
+    priority = ""
+    candidate = _band_candidate(roi_img)
+    if keep_unread_strips and candidate is not None:
+        candidate["elapsed_sec"] = round(time.monotonic() - _wait_started, 1)
+        if _health["band_first"] is None:
+            _health["band_first"] = candidate
+        _health["band_last"] = candidate
+        if not candidate["visible"]:
+            _health["band_excluded"] += 1
+    if candidate is not None and candidate["visible"]:
         _health["band_unread"] += 1
         _streak["n"] += 1
         _streak["gap"] = 0
-        _health["band_unread_streak_max"] = max(_health["band_unread_streak_max"], _streak["n"])
+        longest = _health["band_unread_streak_max"]
+        if longest == 0:
+            priority = "_first"
+        elif longest < BAND_STREAK_THRESHOLD <= _streak["n"]:
+            priority = "_streak"
+        _health["band_unread_streak_max"] = max(longest, _streak["n"])
     else:
         _streak["gap"] += 1
         if _streak["gap"] > BAND_STREAK_GAP:
@@ -356,7 +422,7 @@ def _note_read(roi_img: np.ndarray, result: StatusResult) -> None:
         recent.append(raw[:40])
         del recent[:-5]
     if keep_unread_strips:
-        _keep_strip(roi_img, raw)
+        _keep_strip(roi_img, raw, priority=priority)
 
 
 def capture_game_window(target_exe: Optional[str] = None) -> tuple[Optional[int], Optional[np.ndarray]]:
