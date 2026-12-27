@@ -8,6 +8,7 @@ from ravens_record_core import logger
 from ravens_record_core.detectors.loading_sequence_detector import capture_frame_with_fallback
 from ravens_record_core.detectors.map_detector import MAP_DETECTION_POLL_INTERVAL_SEC, MapDetectionSession, PreMatchSequenceState
 from ravens_record_core.hooks import ISSUE_MAP_TIMEOUT
+from ravens_record_core.match_session import MatchSession
 from ravens_record_core.monitor.base import MonitorContext, is_process_running, log
 
 # MapDetector のシーケンスタイムアウト（秒）
@@ -16,7 +17,7 @@ MAP_DETECTION_TIMEOUT_SEC = 90.0
 MAP_DETECTION_DARK_POLL_INTERVAL_SEC = 0.05
 
 
-def wait_for_map_detection(ctx: MonitorContext) -> MapDetectionSession | None:
+def wait_for_map_detection(ctx: MonitorContext, match_session: MatchSession) -> MapDetectionSession | None:
     """LoadingSequenceDetector.COMPLETE の後、試合前シーケンスを監視する。
 
     Alpha初期ビュー → 暗転 → Beta初期ビュー → 暗転 → カウントダウン → 暗転（試合開始）
@@ -43,6 +44,7 @@ def wait_for_map_detection(ctx: MonitorContext) -> MapDetectionSession | None:
             # step() に画像が一度も届かない間も、マップ待ちで監視全体を止めない。
             if time.monotonic() - started >= MAP_DETECTION_TIMEOUT_SEC:
                 log("[マップ判定] 撮影できないまま制限時間に達しました。スコア監視へ進みます。")
+                match_session.map_timed_out = True
                 ctx.hooks.on_issue(ISSUE_MAP_TIMEOUT)
                 return None
             time.sleep(MAP_DETECTION_POLL_INTERVAL_SEC)
@@ -67,6 +69,7 @@ def wait_for_map_detection(ctx: MonitorContext) -> MapDetectionSession | None:
 
         if result.state == PreMatchSequenceState.TIMEOUT:
             log("[マップ判定] タイムアウト: 試合前シーケンスが完了しませんでした。判定をスキップします。")
+            match_session.map_timed_out = True
             ctx.hooks.on_issue(ISSUE_MAP_TIMEOUT)
             return None
 

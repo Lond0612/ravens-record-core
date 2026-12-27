@@ -152,14 +152,36 @@ class PreMatchDarkTests(unittest.TestCase):
                 self.assertEqual(d.step(BRIGHT, 1.0).state.name, "WAITING_DARK_2")
                 self.assertEqual(d.step(BRIGHT, 1.5).state.name, expected)
 
+    def test_second_dark_timeout_counts_only_this_wait(self):
+        from ravens_record_core.detectors import single_hud
+
+        for first in (DARK, GREY_BLANK):
+            with self.subTest(first_dark=first is DARK):
+                d = lsd.PreMatchSequenceDetector()
+                for now, img in frames([(5, BRIGHT), (1, first), (12, GREY_BLANK)], 0.5):
+                    if d.step(img, now).state.name == "WAITING_DARK_2":
+                        break
+                self.assertEqual(d.state.name, "WAITING_DARK_2")
+                bars = {"own": {"ap": 100}, "opp": {"ap": 80}}
+                with (mock.patch.object(single_hud, "read_timer", side_effect=[None, 117, 117]),
+                      mock.patch.object(single_hud, "read_bars", side_effect=[None, bars])):
+                    d.step(BRIGHT, now + 1)
+                    self.assertEqual(d.step(BRIGHT, now + 19.5).state.name, "WAITING_DARK_2")
+                    self.assertEqual(d.step(BRIGHT, now + 20).state.name, "TIMEOUT")
+                message = lsd._log.call_args.args[0]
+                self.assertIn("最小の輝度=60.0、撮影 3 枚", message)
+                self.assertIn("時計 2 回、うち両側AP 1 回", message)
+
     def test_no_frames_cannot_block_score_monitor_forever(self):
         from ravens_record_core.monitor import map_detection as md
 
         ctx = mock.Mock()
+        session = md.MatchSession()
         with (mock.patch.object(md, "MapDetectionSession"), mock.patch.object(md, "is_process_running", return_value=True),
               mock.patch.object(md, "capture_frame_with_fallback", return_value=None),
               mock.patch.object(md.time, "monotonic", side_effect=[0, 91]), mock.patch.object(md, "log")):
-            self.assertIsNone(md.wait_for_map_detection(ctx))
+            self.assertIsNone(md.wait_for_map_detection(ctx, session))
+        self.assertTrue(session.map_timed_out)
         ctx.hooks.on_issue.assert_called_once_with(md.ISSUE_MAP_TIMEOUT)
 
     def test_waiting_for_dark(self):

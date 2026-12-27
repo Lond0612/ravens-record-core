@@ -350,7 +350,7 @@ import argparse
 
 
 def save_match_log(my_score: int, enemy_score: int, output_path: str = None, basis: str = "boxes",
-                   flow: Optional[dict] = None) -> str:
+                   flow: Optional[dict] = None, banner_empty_boxes: bool = False) -> str:
     """要件3.3: 試合終了時にJSON形式のログファイルをローカルに保存する
 
     basis: スコアの根拠（boxes: マスの判定 / result_screen: リザルト画面 / end_banner: 試合の終わりの帯）。
@@ -362,6 +362,8 @@ def save_match_log(my_score: int, enemy_score: int, output_path: str = None, bas
         "enemy_score": enemy_score,
         "basis": basis,
     }
+    if basis == "end_banner":
+        data["banner_empty_boxes"] = banner_empty_boxes
     if flow and flow.get("rounds"):
         data["flow"] = flow  # 試合の流れ（AP・衝撃値の推移。single_flow）
 
@@ -723,11 +725,13 @@ def main(argv: list[str] | None = None) -> None:
                         log(f"[試合の終わり] {event}")
                     end_events_logged = len(end_watcher.events)
                     decided = end_watcher.decided_score(latched_my_score, latched_enemy_score)
-                    if decided is not None and decided[:2] != end_saved:
+                    # 同点でもリザルト画面で裏付けられたら、帯だけで決めた記録を更新する。
+                    if decided is not None and decided != end_saved:
                         my_final, enemy_final, basis = decided
                         save_match_log(my_final, enemy_final, args.output,
-                                       basis="result_screen" if basis == "リザルト画面" else "end_banner", flow=flow.finish())
-                        end_saved, end_saved_at = (my_final, enemy_final), loop_start
+                                       basis="result_screen" if basis == "リザルト画面" else "end_banner", flow=flow.finish(),
+                                       banner_empty_boxes=latched_my_score == latched_enemy_score == 0)
+                        end_saved, end_saved_at = decided, loop_start
                         logger.emit("score_confirmed",
                                     f"[最終スコア確定] {basis}から、最終スコアを {my_final}-{enemy_final} と判断しました"
                                     f"（マスの判定: {latched_my_score}-{latched_enemy_score}）。",

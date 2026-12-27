@@ -70,6 +70,22 @@ def keep_missed_score_strips(session_id: str) -> None:
         log(f"[警告] スコアの帯の画像を残せませんでした: {e}")
 
 
+LATE_FIRST_ROUND_SEC = 600  # 別試合の混入を疑うまでの暫定の秒数
+
+
+def _suspect_other_match(session: MatchSession) -> bool:
+    """マップ判定に失敗し、ずっと後の長いラウンドと勝敗の帯だけを拾った場合に限る。"""
+    if not (session.map_timed_out and session.score_basis == "end_banner" and session.banner_empty_boxes
+            and session.score_started_at is not None and session.score_my is not None and session.score_enemy is not None):
+        return False
+    rounds = (session.flow or {}).get("rounds")
+    if not isinstance(rounds, list) or not rounds or not isinstance(rounds[0], dict):
+        return False
+    start, limit = rounds[0].get("start_t"), rounds[0].get("limit")
+    return (isinstance(start, (int, float)) and isinstance(limit, (int, float))
+            and start - session.score_started_at >= LATE_FIRST_ROUND_SEC and limit > 120)
+
+
 LOBBY_RETURN_TIMEOUT_SEC = 60.0  # 試合のあと、SINGLE ロビーへの復帰を待つ最長の秒数
 
 
@@ -86,6 +102,13 @@ def wait_for_post_match_and_close_session(ctx: MonitorContext, match_session: Ma
     match_session.score_basis = _load_score(match_session)
     # 試合中に、ゲームが最小化されていた時間（ScoreDetector が数える）。大半が最小化なら、読めなかったのはそのため
     window_time = _read_window_time(match_session.score_log_path)
+    if _suspect_other_match(match_session):
+        log("[中断] マップ判定が時間切れになり、監視開始から10分以上後に初めて残り120秒超のラウンドを検出しました。"
+            "勝敗の帯のみでマスが0-0のため、別の試合の結果とみなし記録を破棄します。")
+        ctx.hooks.on_match_settled(match_session, VERDICT_ABORTED, window_time)
+        match_session.close_without_score()
+        _remove_window_time(match_session.score_log_path)
+        return None
     mostly_minimized = _is_mostly_minimized(window_time)
     _report_score_problem(ctx, match_session, match_session.score_basis, mostly_minimized, game_closed)
 
@@ -134,6 +157,7 @@ def _load_score(match_session: MatchSession) -> str | None:
             score_data = json.load(f)
             match_session.score_my = score_data.get("my_score")
             match_session.score_enemy = score_data.get("enemy_score")
+            match_session.banner_empty_boxes = score_data.get("banner_empty_boxes") is True
             flow = score_data.get("flow")
             match_session.flow = flow if isinstance(flow, dict) and flow.get("rounds") else None
             return score_data.get("basis")

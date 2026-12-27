@@ -450,7 +450,7 @@ class Monitor:
 
     def _detect_map(self, skip: bool) -> None:
         """マップを判定して、試合の記録に入れる。skip: ロードの終わりを確かめられなかった（マップは未判定のまま）"""
-        session_result = None if skip else wait_for_map_detection(self.ctx)
+        session_result = None if skip else wait_for_map_detection(self.ctx, self.match_session)
         result = session_result._result if session_result else None
         if result is not None:
             self.match_session.map_result = result

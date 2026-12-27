@@ -86,11 +86,14 @@ class MatchSession:
 
     # --- 試合中データ（MapDetector）---
     map_result:  Optional[object] = field(default=None, init=False)  # MatchMapResult
+    map_timed_out: bool = field(default=False, init=False)
 
     # --- 試合後データ（ScoreDetector）---
     score_my:       Optional[int] = field(default=None, init=False)
     score_enemy:    Optional[int] = field(default=None, init=False)
     score_log_path: Optional[str] = field(default=None, init=False)
+    score_started_at: Optional[float] = field(default=None, init=False)  # flow の start_t と同じ time.time()
+    banner_empty_boxes: bool = field(default=False, init=False)
     # 試合の流れ（ラウンドごとの AP・衝撃値の推移とスタッガー。single_flow の finish()。読めなければ None。v2.4.3〜）
     flow:           Optional[dict] = field(default=None, init=False)
 
@@ -158,6 +161,7 @@ class MatchSession:
             )
         self.state = SessionState.IN_MATCH
         self._in_match_at = time.monotonic()
+        self.score_started_at = time.time()
         _log_info(f"[MatchSession] セッション {self.session_id}: 試合開始 (IN_MATCH)。")
 
     def close(self) -> Optional[str]:

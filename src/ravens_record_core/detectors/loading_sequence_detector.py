@@ -476,9 +476,7 @@ class PreMatchSequenceDetector:
         self._hud_streak = 0             # 対戦の画面が続けて見えた回数
         self._clock_sample: Optional[tuple[float, int]] = None
         self._clock_check_at = 0.0
-        self._wait_frames = 0            # 暗転を待つ間に撮れた枚数（打ち切ったときの調査用）
-        self._wait_min_brightness = 255.0
-        self._wait_since: Optional[float] = None
+        self._reset_wait_stats()
 
     def reset(self) -> None:
         """シーケンスを最初からやり直す"""
@@ -492,9 +490,20 @@ class PreMatchSequenceDetector:
         self._hud_streak = 0
         self._clock_sample = None
         self._clock_check_at = 0.0
+        self._reset_wait_stats()
+
+    def _reset_wait_stats(self, since: Optional[float] = None) -> None:
         self._wait_frames = 0
         self._wait_min_brightness = 255.0
-        self._wait_since = None
+        self._wait_since = since
+        self._clock_reads = 0
+        self._both_ap_reads = 0
+
+    def _wait_for_second_dark(self, now: float) -> None:
+        self.state = PreMatchSequenceState.WAITING_DARK_2
+        self._streak, self._streak_since = 0, None
+        self._view_confirmed_at = now
+        self._reset_wait_stats(now)
 
     def is_dark(self, img_bgr: np.ndarray, brightness: float) -> tuple[bool, bool]:
         """(暗転か, 一様な暗い画面として暗転とみなしたか)"""
@@ -527,10 +536,13 @@ class PreMatchSequenceDetector:
 
         f = team_hud.to_1080(frame)
         remaining = single_hud.read_timer(f)
+        if remaining is not None:
+            self._clock_reads += 1
         bars = single_hud.read_bars(f) if remaining else None
         if not bars or any(bars[side]["ap"] is None for side in ("own", "opp")):
             self._clock_sample = None
             return
+        self._both_ap_reads += 1
         previous = self._clock_sample
         self._clock_sample = (now, remaining)
         if previous is None or now - previous[0] > 1.5:
@@ -540,13 +552,13 @@ class PreMatchSequenceDetector:
         elif previous[1] - remaining == 1:
             # 対戦中の映像でマップを推測せず、スコアの監視へ進む。
             self.state = PreMatchSequenceState.TIMEOUT
-            _log("[試合前シーケンス] 残り時間が動いているため、暗転待ちを終了します。")
+            _log(f"[試合前シーケンス] 残り時間が動いているため、暗転待ちを終了します（{self._wait_stats(now)}）。")
 
     def _wait_stats(self, now: float) -> str:
         """暗転を待つ間の様子（打ち切ったときにログに残す。暗転を撮り逃したのか、暗転が来なかったのかの手がかり）"""
         seconds = max(now - (self._wait_since or now), 1e-6)
         return (f"この間の最小の輝度={self._wait_min_brightness:.1f}、撮影 {self._wait_frames} 枚"
-                f"（{self._wait_frames / seconds:.1f} 枚/秒）")
+                f"（{self._wait_frames / seconds:.1f} 枚/秒）、時計 {self._clock_reads} 回、うち両側AP {self._both_ap_reads} 回")
 
     @property
     def waiting_for_dark(self) -> bool:
@@ -571,7 +583,7 @@ class PreMatchSequenceDetector:
         dark_note = "（一様な暗い画面として）" if uniform_dark else ""
         previous_state = self.state
 
-        # 暗転を待つ間の様子（Alpha の確定から、カウントダウンに入るまで）
+        # 暗転を待つ間の様子（2 回目の暗転待ちに入ったら数え直す）
         if self.state in (PreMatchSequenceState.WAITING_DARK_1, PreMatchSequenceState.WAITING_INITIAL_BETA,
                           PreMatchSequenceState.WAITING_DARK_2):
             if self._wait_since is None:
@@ -593,8 +605,9 @@ class PreMatchSequenceDetector:
         # タイムアウト判定
         if self.state not in (PreMatchSequenceState.COMPLETE, PreMatchSequenceState.TIMEOUT):
             if now - self._start_time >= self.timeout_sec:
+                stats = f"（{self._wait_stats(now)}）" if self.state == PreMatchSequenceState.WAITING_DARK_2 else ""
                 self.state = PreMatchSequenceState.TIMEOUT
-                _log("[試合前シーケンス] タイムアウト: 規定時間内にシーケンスが完了しませんでした。")
+                _log(f"[試合前シーケンス] タイムアウト: 規定時間内にシーケンスが完了しませんでした{stats}。")
 
         if self.state == PreMatchSequenceState.WAITING_INITIAL_ALPHA:
             if self._view_confirmed(is_dark, now):
@@ -610,17 +623,13 @@ class PreMatchSequenceDetector:
                 _log(f"1回目の暗転を検出しました（Alpha→Beta遷移）{dark_note}。Beta初期ビューを待ちます。")
             elif now - self._view_confirmed_at >= PRE_MATCH_DARK1_FALLBACK_SEC:
                 # 1 回目の暗転を見逃した（短い・真っ黒にならない）。いまは Beta の紹介が出ているので、2 回目の暗転を待つ
-                self.state = PreMatchSequenceState.WAITING_DARK_2
-                self._streak, self._streak_since = 0, None
-                self._view_confirmed_at = now
+                self._wait_for_second_dark(now)
                 _log(f"Alpha初期ビューの確定から{PRE_MATCH_DARK1_FALLBACK_SEC:.0f}秒たっても暗転が来ないため、1回目の暗転を見逃したとみなし、"
                      "2回目の暗転を待ちます（輝度=" f"{brightness:.1f}）。")
 
         elif self.state == PreMatchSequenceState.WAITING_INITIAL_BETA:
             if self._view_confirmed(is_dark, now):
-                self.state = PreMatchSequenceState.WAITING_DARK_2
-                self._streak, self._streak_since = 0, None
-                self._view_confirmed_at = now
+                self._wait_for_second_dark(now)
                 _log("Beta初期ビューを確定しました。暗転を待ちます。")
 
         elif self.state == PreMatchSequenceState.WAITING_DARK_2:
