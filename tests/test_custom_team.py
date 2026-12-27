@@ -59,6 +59,24 @@ class FakeTimeline:
                 "summary": {"team_kills": 1, "own_slot": 3, "priority_sec": {"a": {"3": 100}}, "targets": {"own": ["0"] * 3, "opp": ["1"] * 3}}}
 
 
+class ParticipantTest(unittest.TestCase):
+    def test_only_positive_hud_score_fills_missing_score(self):
+        ctx = mock.Mock()
+        settings = mock.Mock(time_limit_raw="5分", map_match=None)
+        for score, measured, expected in ((0, None, None), (150, None, 150), (150, 0, 0)):
+            timeline = FakeTimeline(299, {"own": 700, "opp": 900, "score": score})
+            timeline.hud_side = "ALPHA"
+            result = team_match.TeamResult(own_side="ALPHA", own_points=measured, points={"BETA": 901})
+            with mock.patch.object(custom_team, "TeamTimeline", return_value=timeline), \
+                    mock.patch.object(custom_team, "_watch_until_banner", return_value="win"), \
+                    mock.patch.object(custom_team, "_wait_result_screen", return_value=result), \
+                    mock.patch.object(custom_team, "_wait_room_return"), \
+                    mock.patch.object(custom_team.matchlog, "write_team_match"), \
+                    mock.patch.object(custom_team.logger, "emit"):
+                payload, _ = custom_team._record(ctx, settings)
+            self.assertEqual((payload["own_points"], payload["opp_points"], payload["own_score"]), (None, 901, expected))
+
+
 class SpectatedTest(unittest.TestCase):
     def run_spectated(self, timeline, results):
         ctx = mock.Mock()
@@ -91,6 +109,15 @@ class SpectatedTest(unittest.TestCase):
         # 観戦では意味の無いもの（自分の SCORE の増え・REBOOTING・自分の番号）は除く
         self.assertEqual(payload["timeline"], [["p", 10.0, 109, 0, 109, None, 0], ["d", 21.0, "b", 2]])
         self.assertEqual(set(payload["summary"]), {"priority_sec", "targets"})
+
+    def test_partial_result_requires_valid_hud_total(self):
+        result = team_match.TeamResult(points={"BETA": 901}, rows={"ALPHA": [273, None, None]})
+        for own in (0, 250):
+            payload, ctx = self.run_spectated(FakeTimeline(299, {"own": own, "opp": 850}), [result])
+            self.assertIsNone(payload)
+            ctx.hooks.on_custom_match.assert_not_called()
+        payload, _ = self.run_spectated(FakeTimeline(299, {"own": 950, "opp": 850}), [result])
+        self.assertEqual((payload["alpha_points"], payload["beta_points"]), (950, 901))
 
     def test_missed_result_screen_uses_hud_only_when_watched_to_the_end(self):
         payload, _ = self.run_spectated(FakeTimeline(299, {"own": 1476, "opp": 969}), [None] * 5)

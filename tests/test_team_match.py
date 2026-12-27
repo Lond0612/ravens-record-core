@@ -67,6 +67,22 @@ class PointsCheckTest(unittest.TestCase):
         self.assertEqual(len(r.settle_points(869, 717)), 1)
         self.assertEqual(r.points["BETA"], 717)
 
+    def test_one_zero_corrected_only_when_row_sum_and_hud_agree(self):
+        r = self.result(717)
+        r.points["ALPHA"] = 0
+        self.assertEqual(r.settle_points(850, 717, "win"), [])
+        self.assertEqual(r.points["ALPHA"], 0)
+        self.assertEqual(len(r.settle_points(869, 717, "win")), 1)
+        self.assertEqual(r.points["ALPHA"], 869)
+
+    def test_voided_keeps_both_zeros_even_when_row_sums_and_hud_agree(self):
+        r = self.result(0)
+        r.points["ALPHA"] = 0
+        r.outcomes = {}
+        self.assertEqual(r.settle_points(869, 717), [])
+        self.assertEqual(r.points, {"ALPHA": 0, "BETA": 0})
+        self.assertEqual(r.result, "draw")
+
     def test_no_agreement_keeps_screen_value(self):
         r = self.result(17)
         r.rows["BETA"][2] = None
@@ -99,6 +115,22 @@ class PayloadTest(unittest.TestCase):
 
     def test_nothing_read(self):
         self.assertIsNone(self.payload(None, None, None)["result"])
+
+    def test_unknown_side_checks_banner_without_assigning_rows(self):
+        r = TeamResult(rows={"ALPHA": [900, None, None]})
+        for own, opp, expected in ((0, 901, (None, 901)), (800, 901, (None, None)), (800, 700, (800, 700))):
+            p = self.payload(r, "win", None)
+            team_match.fill_hud_points(p, r, {"own": own, "opp": opp})
+            self.assertIsNone(p["own_side"])
+            self.assertEqual((p["own_points"], p["opp_points"]), expected)
+
+    def test_hud_checks_rows_and_keeps_measured_zero(self):
+        for rows, value, expected in (([273, 100, None], 350, None), ([273, 100, 50], 500, None),
+                                      ([273, 100, 50], 423, 423)):
+            r = TeamResult(points={"ALPHA": 0}, rows={"BETA": rows})
+            p = self.payload(r, "win", "BETA")
+            team_match.fill_hud_points(p, r, {"own": value, "opp": 100})
+            self.assertEqual((p["own_points"], p["opp_points"]), (expected, 0))
 
     def test_own_row_missing_uses_hud_side_outcome(self):
         # 自分の行の白い枠が見つからない（own_side None）が、試合中の画面で読んだ陣営の勝敗がリザルト画面にある
@@ -168,6 +200,24 @@ class FlowTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 team.record_team_match(self.ctx)
         self.assertEqual(self.hooks.calls, ["started", ("ended", False)])
+
+    def test_partial_result_keeps_win_and_timeline_without_zero_total(self):
+        r = TeamResult(points={"BETA": 901}, rows={"ALPHA": [273, None, None], "BETA": [472, 252, 177]})
+        timeline = team.TeamTimeline()
+        timeline.started = True
+        timeline.fields["opp"].value = 901
+        timeline.changes.append((170.0, "opp", 0, 901))
+        with mock.patch.object(team, "_capture", return_value=None), mock.patch.object(team, "TeamTimeline", return_value=timeline):
+            p, _ = self.run_flow((r, "win", "ALPHA"))
+        self.assertEqual((p["result"], p["result_basis"], p["own_points"], p["opp_points"]), ("win", "banner", None, 901))
+        self.assertIn(["p", 170.0, 0, 901, 0, 0, 901], p["timeline"])
+
+    def test_row_sum_and_hud_agree_but_contradict_banner(self):
+        r = TeamResult(own_side="ALPHA", points={"BETA": 901}, rows={"ALPHA": [300, 300, 200]})
+        with mock.patch.object(team, "_capture", return_value=None), \
+                mock.patch.object(team.TeamTimeline, "hud_totals", return_value={"own": 800, "opp": 902}):
+            p, _ = self.run_flow((r, "win", "ALPHA"))
+        self.assertEqual((p["result"], p["own_points"], p["opp_points"]), ("win", None, 901))
 
     def test_missing_result_screen_falls_back_to_hud_totals(self):
         fake_timeline = mock.MagicMock()

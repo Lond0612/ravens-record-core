@@ -105,14 +105,19 @@ def _record(ctx: MonitorContext, settings) -> tuple[dict | None, bool]:
 
     hud = timeline.hud_totals()
     if result is not None:
-        for note in result.settle_points(hud.get("own"), hud.get("opp")):
+        for note in result.settle_points(hud.get("own"), hud.get("opp"), banner):
             log(f"[カスタム] リザルト画面の合計を直しました: {note}")
     payload = team_match.build_payload(played_at, ended_at, result, banner, timeline.hud_side, None, None, _app_version(ctx))
     # リザルト画面を読めなかったときは、試合中の表示で最後に読めた値で補う
     if payload["own_side"] is not None:
-        for key, field in (("own_points", "own"), ("opp_points", "opp"), ("own_score", "score")):
-            if payload[key] is None:
-                payload[key] = hud.get(field)
+        for note in team_match.fill_hud_points(payload, result, hud):
+            log(f"[カスタム] {note}")
+        if payload["own_score"] is None and hud.get("score") is not None:
+            if hud["score"] > 0:
+                payload["own_score"] = hud["score"]
+                log(f"[カスタム] 自分の得点を試合中の表示で補いました（{hud['score']}PT）")
+            else:
+                log("[カスタム] 試合中の自分の得点は未確定の可能性があるため補いません")
     payload["match_kind"] = "custom"
     payload["settings_raw"] = {"format_raw": settings.format_raw, "time_limit_raw": settings.time_limit_raw,
                                "swap_mode_raw": settings.swap_mode_raw, "map_raw": settings.map_raw}
@@ -173,8 +178,10 @@ def _record_spectated(ctx: MonitorContext, settings, started_at: datetime, start
     beta = result.points.get("BETA") if result is not None else None
     hud = timeline.hud_totals()
     if (alpha is None or beta is None) and timeline.started and limit - timeline.last_t <= SPECTATE_HUD_FALLBACK_REMAINING_SEC:
-        alpha = alpha if alpha is not None else hud.get("own")
-        beta = beta if beta is not None else hud.get("opp")
+        totals = {"own_side": "ALPHA", "own_points": alpha, "opp_points": beta}
+        for note in team_match.fill_hud_points(totals, result, hud):
+            log(f"[カスタム] 観戦: {note}")
+        alpha, beta = totals["own_points"], totals["opp_points"]
     if alpha is None or beta is None:
         logger.emit("custom_team_spectated_skipped", "[カスタム] 観戦したチームの対戦の結果を読み取れなかったため、記録しませんでした",
                     level="warn", msg_key="event.customTeamSpectatedSkipped")

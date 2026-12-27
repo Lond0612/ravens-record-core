@@ -88,14 +88,17 @@ class TeamResult:
         rows = self.rows.get(side) or []
         return sum(rows) if len(rows) == 3 and None not in rows else None
 
-    def settle_points(self, hud_own: Optional[int], hud_opp: Optional[int]) -> list[str]:
+    def settle_points(self, hud_own: Optional[int], hud_opp: Optional[int], banner: Optional[str] = None) -> list[str]:
         """合計が 3 人の和と合わない陣営は、「画面の合計」「3 人の和」「試合中の表示の最後の値」のうち 2 つが合う値にする。
         直した陣営の説明を返す（ログ用）"""
         notes = []
-        if self.own_side is None:
+        if self.own_side is None or self.voided:
             return notes
         for side, hud in ((self.own_side, hud_own), (self.opp_side, hud_opp)):
             if self.verified(side):
+                continue
+            # 勝敗が分かるときは、欠損の補完を勝敗との照合まで待つ。
+            if self.points.get(side) is None and (banner or self.outcomes.get(self.own_side) in ("win", "lose")):
                 continue
             seen = [v for v in (self.points.get(side), self.row_sum(side), hud if hud else None) if v is not None]
             agreed = next((v for v in seen if seen.count(v) >= 2), None)
@@ -305,6 +308,41 @@ def spectated_timeline(detail: dict) -> dict:
     summary = detail.get("summary") or {}
     kept = {k: summary[k] for k in ("priority_sec", "targets") if k in summary}
     return {"timeline": timeline, "summary": kept}
+
+
+def fill_hud_points(payload: dict, result: Optional[TeamResult], hud: dict) -> list[str]:
+    """欠けた合計だけを補う。観戦では自チームを ALPHA とし、勝敗の照合はしない。"""
+    notes = []
+    candidates = {}
+    side = payload["own_side"]
+    opp = None if side is None else ("BETA" if side == "ALPHA" else "ALPHA")
+    for key, field, team in (("own_points", "own", side), ("opp_points", "opp", opp)):
+        value = hud.get(field)
+        if payload[key] is not None or value is None:
+            continue
+        label = f"{team or field} {value}PT"
+        if value <= 0:
+            notes.append(f"{label} は未確定の可能性があるため補いません")
+            continue
+        if result is not None and team is not None:
+            rows = result.rows.get(team) or []
+            subtotal = sum(v for v in rows if v is not None)
+            if value < subtotal or result.row_sum(team) not in (None, value):
+                notes.append(f"{label} は個人PTの合計 {subtotal} と合わないため補いません")
+                continue
+        candidates[key] = value
+
+    own = candidates.get("own_points", payload["own_points"])
+    other = candidates.get("opp_points", payload["opp_points"])
+    outcome = payload.get("result")
+    if candidates and outcome and own is not None and other is not None:
+        if outcome != ("win" if own > other else "lose" if own < other else "draw"):
+            notes.append(f"{own}-{other} は勝敗 {outcome} と合わないため補いません")
+            return notes
+    payload.update(candidates)
+    for key, value in candidates.items():
+        notes.append(f"{key} を試合中の表示で補いました（{value}PT）")
+    return notes
 
 
 def build_payload(played_at, ended_at, result: Optional[TeamResult], banner_outcome: Optional[str], hud_side: Optional[str],
