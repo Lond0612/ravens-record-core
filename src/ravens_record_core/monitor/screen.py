@@ -23,7 +23,7 @@ def screen_watcher(ctx: "MonitorContext") -> ScreenStateWatcher:
         ctx.screen = ScreenStateWatcher(
             mode_fn=lambda shot=None: detect_current_screen_mode(ctx.trigger_exe, shot=shot),
             status_fn=lambda shot=None: _match_status_and_lobby(ctx, shot),
-            capture_fn=lambda: capture_game_window(ctx.trigger_exe),
+            capture_fn=lambda: capture_game_window(ctx.trigger_exe, top_band=True),
         )
         ctx.screen.start()
     return ctx.screen

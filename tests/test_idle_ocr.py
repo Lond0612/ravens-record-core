@@ -32,7 +32,7 @@ class IdleOcrTests(unittest.TestCase):
             status.detect_status(self.img)
             mode.detect_mode(self.img)
         rows = perf.counts.take()
-        self.assertEqual(rows["mode"][::3], (8, 6))
+        self.assertEqual(rows["mode"][::3], (4, 6))
         self.assertEqual(rows["status"][::3], (4, 6))
 
     def test_grayscale_rescue(self):
@@ -53,22 +53,64 @@ class IdleOcrTests(unittest.TestCase):
         self.assertIsNone(status.detect_status(self.img).status)
 
     def test_mode_success_unlocks_idle_only(self):
-        self.ocr.side_effect = ["", "CUSTOM MATCH", "TEAM", "TEAM"]
+        self.ocr.side_effect = ["CUSTOM MATCH", "TEAM", "TEAM"]
         self.assertEqual(mode.detect_mode(self.img).mode, "CUSTOM")
+        self.assertEqual(self.ocr.call_count, 1)  # 1 回目 whitelist で CUSTOM も 1 回で判定する
         self.assertEqual(mode.detect_mode(self.img).mode, "TEAM")
         self.clock.return_value = 100
         self.assertEqual(mode.detect_mode(self.img, in_match=True).mode, "TEAM")
         self.assertIsNone(mode.detect_mode(self.img, in_match=True).mode)
+
+    def test_mode_idle_fallback_runs_only_with_heading_hint(self):
+        # 待機中で候補断片が無ければ 2 回目のフォールバック OCR を省く
+        self.ocr.return_value = "MENU"
+        self.assertIsNone(mode.detect_mode(self.img).mode)
+        self.assertEqual(self.ocr.call_count, 1)
+        # 候補断片（例: MATCH）があれば 2 回目フォールバックで救済する
+        self.clock.return_value = 3
+        self.ocr.side_effect = ["MATCH", "CUSTOM MATCH"]
+        self.assertEqual(mode.detect_mode(self.img).mode, "CUSTOM")
+        self.assertEqual(self.ocr.call_count, 3)
+
+    def test_likely_band_returns_to_3s_limit_after_two_misses(self):
+        faint = self.img.copy()
+        faint[faint[:, :, 0] > 0] = (228, 251, 255)
+        self.assertTrue(status._likely_band(faint))
+        self.ocr.return_value = ""
+        # 連続 2 回未読まではバイパスし、3 回目からは通常の 3 秒制限へ戻る
+        for t in range(6):
+            self.clock.return_value = t
+            self.assertIsNone(status.detect_status(faint).status)
+        self.assertEqual(self.ocr.call_count, 3)  # t=0, t=1（バイパス2回）, t=4（3秒制限）
+        # 帯が消えてリセットされれば、次の出現時は再び即時バイパスする
+        self.clock.return_value = 5
+        status.detect_status(np.zeros_like(faint))
+        self.clock.return_value = 6
+        status.detect_status(faint)
+        self.assertEqual(self.ocr.call_count, 4)
+
+    def test_likely_band_keeps_bypass_while_matching(self):
+        faint = self.img.copy()
+        faint[faint[:, :, 0] > 0] = (228, 251, 255)
+        self.ocr.side_effect = ["Matchmaking", "", "", "Commencing match"]
+        self.assertEqual(status.detect_status(faint).status, "MATCHING")
+        for t in (1, 2):
+            self.clock.return_value = t
+            self.assertIsNone(status.detect_status(faint).status)
+        self.clock.return_value = 3
+        # 直前 MATCHING 中は 2 回未読でもバイパスを維持し、次の対戦開始を待たずに読む
+        self.assertEqual(status.detect_status(faint).status, "MATCH_START")
+        self.assertEqual(self.ocr.call_count, 4)
 
     def test_ocr_always_keeps_shape_priority(self):
         perf.TEST = "ocr_always"
         for _ in range(3):
             status.detect_status(self.img)
             mode.detect_mode(self.img)
-        self.assertEqual(self.ocr.call_count, 9)
+        self.assertEqual(self.ocr.call_count, 6)
         mode.ocr_shapes.read.return_value = "TEAM"
         self.assertEqual(mode.detect_mode(self.img).mode, "TEAM")
-        self.assertEqual(self.ocr.call_count, 9)
+        self.assertEqual(self.ocr.call_count, 6)
 
     def test_idle_shape_restores_limit_without_resetting_time(self):
         self.ocr.return_value = "TEAM"
@@ -80,7 +122,7 @@ class IdleOcrTests(unittest.TestCase):
         for t in range(1, 10):
             self.clock.return_value = t
             mode.detect_mode(self.img)
-            self.assertEqual(self.ocr.call_count, 1 + 2 * (t // 3))
+            self.assertEqual(self.ocr.call_count, 1 + (t // 3))
 
     def test_without_idle_shape_stays_unlimited_even_after_in_match_shape(self):
         self.ocr.return_value = "TEAM"
@@ -91,7 +133,7 @@ class IdleOcrTests(unittest.TestCase):
         for t in range(1, 6):
             self.clock.return_value = t
             mode.detect_mode(self.img)
-            self.assertEqual(self.ocr.call_count, 1 + 2 * t)
+            self.assertEqual(self.ocr.call_count, 1 + t)
 
     def test_in_match_ocr_does_not_unlock_idle(self):
         self.clock.return_value = 100

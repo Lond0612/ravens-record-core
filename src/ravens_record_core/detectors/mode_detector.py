@@ -131,9 +131,9 @@ def _capture_window_content(hwnd) -> Optional[np.ndarray]:
         win32gui.ReleaseDC(hwnd, hwnd_dc)
 
 
-def _crop_roi_percent(img_bgr: np.ndarray, roi_percent: dict) -> np.ndarray:
-    """画像全体に対する相対座標(%)でROIを切り出す"""
-    h, w = img_bgr.shape[:2]
+def _crop_roi_percent(img_bgr: np.ndarray, roi_percent: dict, full_size: Optional[tuple[int, int]] = None) -> np.ndarray:
+    """画像全体に対する相対座標(%)でROIを切り出す。full_size=(w, h) があれば元サイズ基準で切り出す。"""
+    w, h = full_size if full_size is not None else (img_bgr.shape[1], img_bgr.shape[0])
     left = int(w * roi_percent["left"])
     top = int(h * roi_percent["top"])
     width = int(w * roi_percent["width"])
@@ -171,6 +171,12 @@ def _is_custom_match_heading(text_upper: str) -> bool:
     """見出しが「CUSTOM MATCH」か（先頭・末尾の読み落としを許容し、「USTOM」か「CUSTO」があればよいとする）。"""
     compact = text_upper.replace(" ", "")
     return "USTOM" in compact or "CUSTO" in compact
+
+
+def _has_mode_hint(text_upper: str) -> bool:
+    """1 回目の結果に、見出しの一部らしい断片があるか（待機中の 2 回目フォールバックを呼ぶ目安）。"""
+    compact = text_upper.replace(" ", "")
+    return any(tok in compact for tok in ("ANK", "MAT", "TCH", "SIN", "NGL", "TEA", "EAM", "CUS", "UST", "STO"))
 
 
 # 試合中（スコアの監視が動いている間）に、見出しの欄を Tesseract で読むかの目安（v1.5.5）。
@@ -215,7 +221,7 @@ def detect_mode(img_bgr: np.ndarray, in_match: bool = False) -> ModeResult:
     elif not _idle_ocr.allow():
         return ModeResult(mode=None, raw_text="")
 
-    config = "--psm 6 -c tessedit_char_whitelist=RANKMATCH:SINGLETEAM "
+    config = "--psm 6 -c tessedit_char_whitelist=RANKMATCH:SINGLETEAMCUO "
     tesseract_setup.ensure()
     raw_text = perf.measure("mode", pytesseract.image_to_string, processed, config=config).strip()
     text_upper = raw_text.upper()
@@ -226,6 +232,11 @@ def detect_mode(img_bgr: np.ndarray, in_match: bool = False) -> ModeResult:
         mode = "TEAM"
     elif re.search(r"SINGL", text_upper) and _is_rank_match_heading(text_upper):
         mode = "SINGLE"
+    elif _is_custom_match_heading(text_upper):
+        # カスタムマッチのルーム画面（見出し「CUSTOM MATCH」）。ランクマッチとしては扱わない
+        mode = "CUSTOM"
+    elif not in_match and not _has_mode_hint(text_upper):
+        mode = None
     else:
         raw_text_fallback = perf.measure("mode", pytesseract.image_to_string, processed, config="--psm 6").strip()
         text_fb_upper = raw_text_fallback.upper()
@@ -249,8 +260,9 @@ def detect_mode(img_bgr: np.ndarray, in_match: bool = False) -> ModeResult:
     return ModeResult(mode=mode, raw_text=raw_text)
 
 
-def capture_game_window(target_exe: Optional[str] = None) -> tuple[Optional[int], Optional[np.ndarray]]:
-    """(ゲームのウィンドウ, クライアント領域の画像)。ウィンドウが無ければ (None, None)、最小化中・撮れなければ画像が None。
+def capture_game_window(target_exe: Optional[str] = None, top_band: bool = False) -> tuple:
+    """(ゲームのウィンドウ, クライアント領域の画像[, 上部帯メタ])。ウィンドウが無ければ (None, None)、最小化中・撮れなければ画像が None。
+    top_band=True かつ ContentLocator 確定済み・再確認不要なときは、DXGI で上部 16% 帯だけを取得し (hwnd, img, (w, h, trimmed)) を返す。
     画面の見張り（ScreenStateWatcher）は、1 回撮ったものを、モード・マッチング状態の両方の読み取りに渡す（shot。2 回撮らない）"""
     if videodevice.is_active():
         frame = videodevice.grab_frame()
@@ -263,6 +275,15 @@ def capture_game_window(target_exe: Optional[str] = None) -> tuple[Optional[int]
     _debug_log(f"ウィンドウ検出: hwnd={hwnd}, title='{win32gui.GetWindowText(hwnd)}'")
     if win32gui.IsIconic(hwnd):
         return hwnd, None
+    plan = screencap.top_band_plan(hwnd) if top_band else None
+    if plan is not None:
+        subrect, meta = plan
+        window_img = screencap.grab_client(hwnd, subrect=subrect)
+        if window_img is not None and window_img.shape[:2] == (subrect[3] - subrect[1], meta[0]):
+            return hwnd, window_img, meta
+        if window_img is None:
+            _debug_log("PrintWindowによるキャプチャに失敗（クライアント領域取得不可）")
+        return hwnd, window_img
     # 手前なら画面から直接（DXGI）、裏なら PrintWindow で撮る（screencap.grab_client。PrintWindow だけだと古い画面が返り続けることがある）
     window_img = screencap.grab_client(hwnd)
     if window_img is None:
@@ -275,14 +296,24 @@ def detect_current_screen_mode(target_exe: Optional[str] = None, monitor_index: 
     """AC6ウィンドウの中身を直接キャプチャしてモード判定する（裏に回っていても取得可能）。in_match は detect_mode を参照。
     shot: capture_game_window で撮ったもの（渡されたら、撮り直さずに使う）"""
     target_exe = target_exe or paths.trigger_exe()
-    hwnd, window_img = shot if shot is not None else capture_game_window(target_exe)
+    raw_shot = shot if shot is not None else capture_game_window(target_exe)
+    if len(raw_shot) == 3:
+        hwnd, window_img, band_meta = raw_shot
+    else:
+        hwnd, window_img = raw_shot
+        band_meta = None
     roi_img = None
     source = "unknown"
 
     if window_img is not None:
-        window_img, _ = screencap.menu_area(window_img)  # 黒い帯・横長のモニターの左右を除く（MatchStatusDetector と同じ）
-        roi_img = _crop_roi_percent(window_img, MODE_ROI_PERCENT)
-        source = "ac6_window_printwindow"
+        if band_meta is not None:
+            mw, mh, _ = band_meta
+            roi_img = _crop_roi_percent(window_img, MODE_ROI_PERCENT, full_size=(mw, mh))
+            source = "ac6_window_top_band"
+        else:
+            window_img, _ = screencap.menu_area(window_img)  # 黒い帯・横長のモニターの左右を除く（MatchStatusDetector と同じ）
+            roi_img = _crop_roi_percent(window_img, MODE_ROI_PERCENT)
+            source = "ac6_window_printwindow"
 
     if roi_img is None:
         if not screencap.monitor_fallback_allowed(hwnd):

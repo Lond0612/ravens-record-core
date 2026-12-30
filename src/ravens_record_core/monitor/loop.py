@@ -13,7 +13,7 @@ import time
 
 from ravens_record_core import __version__
 from ravens_record_core.detectors.loading_sequence_detector import capture_frame_with_fallback
-from ravens_record_core.detectors.mode_detector import detect_current_screen_mode, find_target_window
+from ravens_record_core.detectors.mode_detector import ModeResult, detect_current_screen_mode, find_target_window
 from ravens_record_core.detectors.rate_detector import capture_stable_rate
 from ravens_record_core.hooks import VERDICT_ABORTED
 from ravens_record_core.match_session import MatchSession
@@ -40,6 +40,8 @@ from ravens_record_core.system import aspect_probe, gamewindow, perf, screencap
 CHECK_INTERVAL_SEC = 5.0
 # スコアの監視中（試合中）の、監視ループの間隔（秒）
 IN_MATCH_INTERVAL_SEC = 0.5
+# スコアの監視中（試合中）に、親プロセス側で見出しを確認する間隔（秒。子プロセスと二重の撮影を抑える）
+IN_MATCH_MODE_CHECK_SEC = 3.0
 # 記録を進めてよくなるのを待つ間の、監視ループの間隔（秒）
 NOT_READY_INTERVAL_SEC = 2.0
 
@@ -77,6 +79,7 @@ class Monitor:
         self.last_header_at = 0.0
         # ランクマッチ（SINGLE）の試合の途中で、文字読み（Tesseract）で TEAM と読めた時刻（2 回続けて読めたら、チーム戦とみなす）
         self.team_read_in_match_at: float | None = None
+        self._last_in_match_mode_check: float | None = None
 
     # ---- 全体 ---------------------------------------------------------------
 
@@ -175,9 +178,17 @@ class Monitor:
             return CHECK_INTERVAL_SEC
 
         # --- Step 1: ModeDetector でランクマッチSINGLEを確認 ---
-        # 試合中（スコアの監視が動いている間）は、見出しが無いのが普通なので、文字の読み取りを控えめにする（カクつき対策）
-        mode_result = detect_current_screen_mode(ctx.trigger_exe,
-                                                 in_match=self.detector_process is not None and self.detector_process.poll() is None)
+        # 試合中（スコアの監視が動いている間）は、見出しが無いのが普通なので、撮影・文字の読み取りを間引く（カクつき対策）
+        in_match_running = self.detector_process is not None and self.detector_process.poll() is None
+        if in_match_running:
+            if self._last_in_match_mode_check is not None and now - self._last_in_match_mode_check < IN_MATCH_MODE_CHECK_SEC:
+                mode_result = ModeResult(mode=None, raw_text="")
+            else:
+                self._last_in_match_mode_check = now
+                mode_result = detect_current_screen_mode(ctx.trigger_exe, in_match=True)
+        else:
+            self._last_in_match_mode_check = None
+            mode_result = detect_current_screen_mode(ctx.trigger_exe, in_match=False)
         current_mode = mode_result.mode
 
         # 試合の途中でなければ、画面の見張りを動かす（試合中は、ロード監視・マップ判定・スコアが画面を見る）
@@ -464,6 +475,7 @@ class Monitor:
         temp_score_path = str(logs_dir / f"temp_score_{session.session_id}.json")
         session.score_log_path = temp_score_path
         self.detector_process = run_score_detector(self.ctx.config, temp_score_path)
+        self._last_in_match_mode_check = time.monotonic()
         self.ctx.set_status("in_match", "対戦中です（スコアを監視しています）", "status.inMatch")
 
 

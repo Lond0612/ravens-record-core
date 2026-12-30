@@ -22,7 +22,7 @@ import numpy as np
 import pytesseract
 
 from ravens_record_core.ocr import ocr_shapes
-from ravens_record_core.system import screencap, tesseract_setup
+from ravens_record_core.system import perf, screencap, tesseract_setup
 
 # 試合の終わりのスコアとして、ありうる組み合わせ (自分, 相手)
 VALID_SCORES = {(2, 0), (2, 1), (1, 2), (0, 2), (2, 2)}
@@ -43,6 +43,9 @@ SIDE_BAR_BOX = (0.2984, 0.0759, 0.3047, 0.0917)
 
 # --- リザルト画面 ---------------------------------------------------------------
 RESULT_HEADING_BOX = (0.036, 0.037, 0.188, 0.088)
+RESULT_HEADING_MIN_CONTRAST = 16       # _stretch 前の見出し領域で、この輝度差未満なら暗転・単色とみなし OCR を省く
+RESULT_HEADING_MIN_TEXT_RATIO = 0.005  # Otsu 2 値化後の文字画素比が範囲外なら見出し無しとみなし OCR を省く
+RESULT_HEADING_MAX_TEXT_RATIO = 0.45
 RESULT_ROWS = {
     "ALPHA": (0.115, 0.289, 0.484, 0.331),
     "BETA": (0.516, 0.289, 0.885, 0.331),
@@ -61,7 +64,13 @@ def _ocr(img: np.ndarray, whitelist: str) -> str:
         return ""
     try:
         tesseract_setup.ensure()
-        return pytesseract.image_to_string(img, lang="eng", config=f"--psm 7 -c tessedit_char_whitelist={whitelist}").strip().upper()
+        return perf.measure(
+            "end",
+            pytesseract.image_to_string,
+            img,
+            lang="eng",
+            config=f"--psm 7 -c tessedit_char_whitelist={whitelist}",
+        ).strip().upper()
     except Exception:
         return ""  # 読めなかった扱い（Tesseract の失敗で、スコアの監視を止めない）
 
@@ -185,11 +194,19 @@ def is_result_screen(frame: np.ndarray) -> bool:
     if float(frame[::16, ::16].mean()) > 70:
         return False
     heading = _crop(frame, RESULT_HEADING_BOX)
+    if heading.size == 0:
+        return False
     if ocr_shapes.read("result_heading", heading) == "RESULT":
         return True
-    gray = _stretch(cv2.cvtColor(heading, cv2.COLOR_BGR2GRAY))
+    raw_gray = cv2.cvtColor(heading, cv2.COLOR_BGR2GRAY)
+    if int(raw_gray.max()) - int(raw_gray.min()) < RESULT_HEADING_MIN_CONTRAST:
+        return False
+    gray = _stretch(raw_gray)
     gray = cv2.resize(gray, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
     _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+    text_ratio = float((binary < 128).mean())
+    if text_ratio < RESULT_HEADING_MIN_TEXT_RATIO or text_ratio > RESULT_HEADING_MAX_TEXT_RATIO:
+        return False
     return "RESULT" in _ocr(binary, "RESULT").replace(" ", "")
 
 
@@ -267,7 +284,7 @@ class EndWatcher:
             else:
                 self._banner_last, self._banner_streak = None, 0
 
-        if self.result is None and now >= self._next_result:
+        if side is None and self.result is None and now >= self._next_result:
             self._next_result = now + RESULT_INTERVAL_SEC
             result = read_result_screen(frame)
             if result is not None:

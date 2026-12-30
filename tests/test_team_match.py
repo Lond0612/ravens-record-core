@@ -259,5 +259,59 @@ class DimmedResultTest(unittest.TestCase):
         self.assertIs(team_match._stretch_dim(bright), bright)
 
 
+class WatchUntilResultThrottleTest(unittest.TestCase):
+    """残り時間が表示されている試合中はリザルト判定を省き、HUD 消失直後から 0.3 秒間隔で検出する"""
+
+    def test_skips_result_while_timer_visible_and_polls_fast_when_hud_gone(self):
+        import numpy as np
+
+        ctx = mock.Mock(trigger_exe="game.exe")
+        ctx.stop_requested.return_value = False
+        now = [0.0]
+        sleeps: list[float] = []
+        # 1 回目: ロード中 (timer_visible=False) → 2・3 回目: 試合中 (timer_visible=True) →
+        # 4 回目: HUD 消失 (timer_visible=False) → 5 回目: リザルト画面
+        timer_states = [True, True, True, False]
+        frame = np.zeros((1080, 1920, 3), np.uint8)
+        timeline = mock.MagicMock()
+        timeline.started = False
+        timeline.timer_visible = False
+
+        def observe(_wall, _frame):
+            visible = timer_states.pop(0) if timer_states else False
+            timeline.timer_visible = visible
+            if visible:
+                timeline.started = True
+
+        timeline.observe.side_effect = observe
+        result_checks = []
+        expected = result()
+
+        def read_result(_frame, with_map=True):
+            result_checks.append(len(sleeps))
+            return expected if len(result_checks) >= 3 else None
+
+        def fake_sleep(sec):
+            sleeps.append(sec)
+            now[0] += sec
+
+        with mock.patch.object(team, "is_process_running", return_value=True), \
+                mock.patch.object(team, "_capture", return_value=frame), \
+                mock.patch.object(team.time, "monotonic", side_effect=lambda: now[0]), \
+                mock.patch.object(team.time, "sleep", side_effect=fake_sleep), \
+                mock.patch.object(team.team_match, "read_team_result", side_effect=read_result), \
+                mock.patch.object(team, "_read_result_screen", return_value=expected), \
+                mock.patch.object(team.match_end, "read_own_side", return_value="ALPHA"), \
+                mock.patch.object(team, "detect_current_screen_mode", return_value=mock.Mock(mode=None)):
+            out = team._watch_until_result(ctx, started=0.0, timeline=timeline)
+
+        self.assertIsNotNone(out)
+        self.assertIs(out[0], expected)
+        # 2・3 回目（timer_visible=True の間）はリザルト判定が呼ばれない
+        self.assertEqual(result_checks, [0, 3, 4])
+        # HUD が消えた直後（4 回目の sleep）は 0.3 秒（BANNER_POLL_SEC）になる
+        self.assertEqual(sleeps[-1], team.BANNER_POLL_SEC)
+
+
 if __name__ == "__main__":
     unittest.main()

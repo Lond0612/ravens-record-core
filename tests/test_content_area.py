@@ -197,5 +197,103 @@ class FrameBlackCheckTest(unittest.TestCase):
         self.assertFalse(screencap._is_black(picture(160, 90)))
 
 
+class TopBandSubrectTest(unittest.TestCase):
+    """確定済み・再確認不要時の上部 16% subrect 撮影が全画面撮影と座標一致し、未確定・再確認・PrintWindow は全画面維持する"""
+
+    def setUp(self):
+        self.t = 0.0
+        patcher = mock.patch.object(screencap, "_locator", screencap.ContentLocator(clock=lambda: self.t))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def settle(self, img):
+        for _ in range(6):
+            screencap.game_area(img)
+            self.t += 0.5
+
+    def test_locked_rect_respects_recheck_schedule(self):
+        img = picture(1920, 1080)
+        self.assertIsNone(screencap.locked_menu_rect((1920, 1080)))  # 未確定は None
+        self.settle(img)
+        self.assertEqual(screencap.locked_menu_rect((1920, 1080)), ((0, 0, 1920, 1080), False))
+        self.t += screencap.ContentLocator.RECHECK_SEC + 0.1
+        self.assertIsNone(screencap.locked_menu_rect((1920, 1080)))  # 再確認時期は全画面へ戻す
+
+    def test_subrect_matches_full_frame_rois_across_aspect_ratios(self):
+        from ravens_record_core.detectors import match_status_detector as ms
+        from ravens_record_core.detectors import mode_detector as md
+
+        cases = [
+            ("16:9", picture(1920, 1080, seed=10)),
+            ("21:9_full", picture(2560, 1080, seed=11)),
+            ("16:9_boxed", boxed(2560, 1440, (320, 180, 2240, 1260))),
+        ]
+        for name, full in cases:
+            with self.subTest(case=name):
+                h, w = full.shape[:2]
+                self.settle(full)
+                expected_area, expected_trimmed = screencap.menu_area(full)
+                expected_mode_roi = md._crop_roi_percent(expected_area, md.MODE_ROI_PERCENT)
+                expected_status_roi = ms._crop_roi_percent(expected_area, ms.STATUS_ROI_PERCENT)
+
+                def fake_grab(_hwnd, subrect=None, src=full):
+                    if subrect is None:
+                        return src
+                    x0, y0, x1, y1 = subrect
+                    return src[y0:y1, x0:x1].copy()
+
+                with mock.patch.object(md.videodevice, "is_active", return_value=False), \
+                        mock.patch.object(md, "find_target_window", return_value=77), \
+                        mock.patch.object(md.win32gui, "IsIconic", return_value=False), \
+                        mock.patch.object(md.win32gui, "GetWindowText", return_value="AC6"), \
+                        mock.patch.object(screencap.win32gui, "GetClientRect", return_value=(0, 0, w, h)), \
+                        mock.patch.object(screencap, "grab_client", side_effect=fake_grab) as grab:
+                    shot = md.capture_game_window("game.exe", top_band=True)
+
+                self.assertEqual(len(shot), 3)
+                self.assertIsNotNone(grab.call_args.kwargs.get("subrect"))
+                self.assertEqual(shot[2][2], expected_trimmed)
+
+                with mock.patch.object(md, "detect_mode", return_value=md.ModeResult("SINGLE", "")) as dm, \
+                        mock.patch.object(ms, "detect_status", return_value=ms.StatusResult(None, "")) as ds, \
+                        mock.patch.object(ms, "_note_read"):
+                    md.detect_current_screen_mode("game.exe", shot=shot)
+                    ms.detect_current_match_status("game.exe", shot=shot)
+
+                np.testing.assert_array_equal(dm.call_args.args[0], expected_mode_roi)
+                np.testing.assert_array_equal(ds.call_args.args[0], expected_status_roi)
+                self.assertEqual(ms._health["last_frame"]["width"], expected_area.shape[1])
+                self.assertEqual(ms._health["last_frame"]["height"], expected_area.shape[0])
+
+    def test_printwindow_fallback_returns_full_frame_tuple(self):
+        from ravens_record_core.detectors import mode_detector as md
+
+        full = picture(1920, 1080, seed=20)
+        self.settle(full)
+        # PrintWindow へフォールバックして全画面サイズが返った場合は 2 要素タプル（全画面扱い）になる
+        with mock.patch.object(md.videodevice, "is_active", return_value=False), \
+                mock.patch.object(md, "find_target_window", return_value=77), \
+                mock.patch.object(md.win32gui, "IsIconic", return_value=False), \
+                mock.patch.object(md.win32gui, "GetWindowText", return_value="AC6"), \
+                mock.patch.object(screencap.win32gui, "GetClientRect", return_value=(0, 0, 1920, 1080)), \
+                mock.patch.object(screencap, "grab_client", return_value=full):
+            shot = md.capture_game_window("game.exe", top_band=True)
+        self.assertEqual(len(shot), 2)
+        self.assertIs(shot[1], full)
+
+    def test_dxgi_cached_frame_slices_subrect_from_full_frame(self):
+        dupl = screencap.DesktopDuplication.__new__(screencap.DesktopDuplication)
+        dupl._last_frames = {}
+        full = picture(640, 360, seed=30)
+        dupl._last_frames[(0, 0, 640, 360)] = full
+        sub = dupl._cached_frame((40, 10, 600, 80))
+        self.assertIsNotNone(sub)
+        np.testing.assert_array_equal(sub, full[10:80, 40:600])
+        self.assertLessEqual(len(dupl._last_frames), dupl._MAX_CACHE)
+        # キャッシュに無い大きい範囲は None
+        dupl._last_frames = {(0, 0, 640, 60): full[:60, :640]}
+        self.assertIsNone(dupl._cached_frame((0, 0, 640, 360)))
+
+
 if __name__ == "__main__":
     unittest.main()

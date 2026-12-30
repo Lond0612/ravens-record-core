@@ -248,9 +248,15 @@ def _watch_until_result(ctx: MonitorContext, started: float, timeline: TeamTimel
         if frame is not None and probes and elapsed >= probes[0][0] and banner is None:
             aspect_probe.observe(frame, probes.pop(0)[1])
         if frame is not None:
-            result = team_match.read_team_result(frame, with_map=False)
-            if result is None and timeline is not None:
+            result = None
+            if timeline is None or not timeline.timer_visible:
+                result = team_match.read_team_result(frame, with_map=False)
+                if result is None and timeline is not None:
+                    timeline.observe(time.monotonic(), frame)
+            else:
                 timeline.observe(time.monotonic(), frame)
+                if not timeline.timer_visible:
+                    result = team_match.read_team_result(frame, with_map=False)
             if debug and result is None:
                 debug.frame(now, frame)
             if result is not None:
@@ -270,7 +276,8 @@ def _watch_until_result(ctx: MonitorContext, started: float, timeline: TeamTimel
             if mode in ("SINGLE", "CUSTOM") or (mode == "TEAM" and elapsed > 45.0):
                 log(f"[チーム戦] 試合の終わりを確認しないまま {mode} の画面に戻りました。記録しません。")
                 return None
-        time.sleep(RESULT_POLL_SEC if banner is not None else BANNER_POLL_SEC if elapsed >= BANNER_SEARCH_AFTER_SEC else POLL_SEC)
+        hud_gone = timeline is not None and timeline.started and not timeline.timer_visible
+        time.sleep(RESULT_POLL_SEC if banner is not None else BANNER_POLL_SEC if (elapsed >= BANNER_SEARCH_AFTER_SEC or hud_gone) else POLL_SEC)
 
 
 def _read_result_screen(ctx: MonitorContext, first_frame, debug: TeamDebug | None = None) -> team_match.TeamResult | None:

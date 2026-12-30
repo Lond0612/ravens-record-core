@@ -12,6 +12,7 @@
 """
 
 import ctypes
+import math
 import threading
 import time
 import uuid
@@ -214,15 +215,15 @@ def _release(ptr) -> None:
 class DesktopDuplication:
     """1 台のモニターの表示内容を、DXGI Desktop Duplication で読む。"""
 
+    _MAX_CACHE = 2
+
     def __init__(self, hmonitor: int):
         self.hmonitor = hmonitor
         self.device = self.context = self.dupl = None
-        self.staging = None
-        self.staging_size = (0, 0)
+        self._stagings: dict[tuple[int, int, int], c_void_p] = {}
         self.origin = (0, 0)
         self.size = (0, 0)
-        self._last: Optional[np.ndarray] = None
-        self._last_rect = None
+        self._last_frames: dict[tuple[int, int, int, int], np.ndarray] = {}
         self.reopened = 0
         self._bind_none()
         self._open()
@@ -301,20 +302,41 @@ class DesktopDuplication:
 
     def close(self) -> None:
         self._bind_none()
-        for name in ("staging", "dupl", "context", "device"):
+        for tex in self._stagings.values():
+            _release(tex)
+        self._stagings.clear()
+        self._last_frames.clear()
+        for name in ("dupl", "context", "device"):
             _release(getattr(self, name))
             setattr(self, name, None)
 
-    def _ensure_staging(self, fmt: int, w: int, h: int) -> None:
-        if self.staging is not None and self.staging_size == (w, h):
-            return
-        _release(self.staging)
-        self.staging = None
+    def _get_staging(self, fmt: int, w: int, h: int) -> c_void_p:
+        key = (fmt, w, h)
+        tex = self._stagings.get(key)
+        if tex is not None:
+            return tex
+        while len(self._stagings) >= self._MAX_CACHE:
+            _release(self._stagings.pop(next(iter(self._stagings))))
         desc = _TEXTURE2D_DESC(w, h, 1, 1, fmt, 1, 0, 3, 0, 0x20000, 0)  # USAGE_STAGING, CPU_ACCESS_READ
         tex = c_void_p()
         _ok(_com(self.device, 5, POINTER(_TEXTURE2D_DESC), c_void_p, POINTER(c_void_p))(byref(desc), None, byref(tex)),
             "CreateTexture2D")
-        self.staging, self.staging_size = tex, (w, h)
+        self._stagings[key] = tex
+        return tex
+
+    def _cached_frame(self, box_key: tuple[int, int, int, int]) -> Optional[np.ndarray]:
+        cached = self._last_frames.get(box_key)
+        if cached is not None:
+            return cached
+        left, top, right, bottom = box_key
+        for (l0, t0, r0, b0), frame in self._last_frames.items():
+            if l0 <= left and t0 <= top and right <= r0 and bottom <= b0:
+                cropped = np.ascontiguousarray(frame[top - t0:bottom - t0, left - l0:right - l0])
+                if len(self._last_frames) >= self._MAX_CACHE:
+                    self._last_frames.pop(next(iter(self._last_frames)))
+                self._last_frames[box_key] = cropped
+                return cropped
+        return None
 
     def grab(self, rect: tuple, timeout_ms: int = 30) -> Optional[np.ndarray]:
         """画面の座標の範囲 rect（left, top, right, bottom）を BGR で返す。画面が変わっていなければ前回の画像。"""
@@ -323,29 +345,27 @@ class DesktopDuplication:
         right, bottom = min(rect[2] - ox, self.size[0]), min(rect[3] - oy, self.size[1])
         if right - left < 16 or bottom - top < 16:
             return None
-        if self._last_rect != (left, top, right, bottom):
-            self._last = None
-            self._last_rect = (left, top, right, bottom)
+        box_key = (left, top, right, bottom)
 
         info = _FRAME_INFO()
         resource = c_void_p()
         hr = self._acquire_next_frame(self.dupl, timeout_ms, byref(info), byref(resource))
         code = hr & 0xFFFFFFFF
         if code == DXGI_ERROR_WAIT_TIMEOUT:
-            return self._last  # 前回から表示が変わっていない
+            return self._cached_frame(box_key)  # 前回から表示が変わっていない
         if code == DXGI_ERROR_ACCESS_LOST:
             # 画面モードの切り替え・UAC など。作り直す（作り直した直後は、画面が変わるまで画像がない）
             self.close()
             self._open()
             self.reopened += 1
-            self._last = None
             return None
         _ok(hr, "AcquireNextFrame")
         if info.LastPresentTime == 0:
             # マウスの動きだけ（画面の中身は更新されていない。作った直後は真っ黒のこともある）。前回の画像のまま
             _release(resource)
             self._release_frame(self.dupl)
-            return self._last
+            return self._cached_frame(box_key)
+        w, h = right - left, bottom - top
         try:
             tex = c_void_p()
             _ok(_method(resource, 0, _FN_QUERY_INTERFACE)(resource, byref(IID_ID3D11Texture2D), byref(tex)),
@@ -355,11 +375,10 @@ class DesktopDuplication:
                 _method(tex, 10, _FN_TEXTURE_GET_DESC)(tex, byref(desc))
                 if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM:
                     raise DxgiError(f"画面の形式 {desc.Format} の読み取り", 0x80004001)
-                w, h = right - left, bottom - top
-                self._ensure_staging(desc.Format, w, h)
+                staging = self._get_staging(desc.Format, w, h)
                 box = _BOX(left, top, 0, right, bottom, 1)
                 # CopySubresourceRegion(dst, 0, 0, 0, 0, src, 0, box)
-                self._copy_subresource_region(self.context, self.staging, 0, 0, 0, 0, tex, 0, byref(box))
+                self._copy_subresource_region(self.context, staging, 0, 0, 0, 0, tex, 0, byref(box))
             finally:
                 _release(tex)
         finally:
@@ -367,15 +386,16 @@ class DesktopDuplication:
             self._release_frame(self.dupl)
 
         mapped = _MAPPED()
-        _ok(self._map(self.context, self.staging, 0, 1, 0, byref(mapped)), "Map")
+        _ok(self._map(self.context, staging, 0, 1, 0, byref(mapped)), "Map")
         try:
-            w, h = self.staging_size
             buf = (ctypes.c_ubyte * (mapped.RowPitch * h)).from_address(mapped.pData)
             arr = np.frombuffer(buf, dtype=np.uint8).reshape(h, mapped.RowPitch // 4, 4)[:, :w, :3]
-            self._last = np.ascontiguousarray(arr)
+            frame = np.ascontiguousarray(arr)
         finally:
-            self._unmap(self.context, self.staging, 0)
-        return self._last
+            self._unmap(self.context, staging, 0)
+        self._last_frames.clear()
+        self._last_frames[box_key] = frame
+        return frame
 
 
 # ---------------------------------------------------------------------------
@@ -480,18 +500,24 @@ class FrameSource:
         # 裏に回っている: 画面に見えているのは別の窓なので、ウィンドウそのものを撮る方式だけ
         return ["printwindow"]
 
-    def _grab_with(self, name: str, st: WindowState) -> Optional[np.ndarray]:
+    def _grab_with(self, name: str, st: WindowState, subrect: Optional[tuple[int, int, int, int]] = None) -> Optional[np.ndarray]:
         if name == "dxgi":
             if self._dxgi is None or self._dxgi.hmonitor != st.monitor:
                 self.close()
                 self._dxgi = DesktopDuplication(st.monitor)
             self.last_dxgi_use = time.monotonic()
-            return self._dxgi.grab(st.client)
+            rect = st.client
+            if subrect is not None:
+                x0, y0, x1, y1 = subrect
+                if 0 <= x0 < x1 <= st.width and 0 <= y0 < y1 <= st.height:
+                    cl, ct = st.client[0], st.client[1]
+                    rect = (cl + x0, ct + y0, cl + x1, ct + y1)
+            return self._dxgi.grab(rect)
         if name == "printwindow":
             return printwindow_client(st.hwnd)
         return gdi_grab(st.client)
 
-    def grab(self, hwnd) -> Optional[np.ndarray]:
+    def grab(self, hwnd, subrect: Optional[tuple[int, int, int, int]] = None) -> Optional[np.ndarray]:
         st = window_state(hwnd)
         self.last_state = st
         if st is None or st.minimized or st.width <= 0 or st.height <= 0:
@@ -500,14 +526,18 @@ class FrameSource:
         candidates = [n for n in self._order(st) if self._disabled_until.get(n, 0) <= now]
         for name in candidates:
             try:
-                img = perf.measure(name, self._grab_with, name, st)
+                if subrect is None:
+                    img = perf.measure(name, self._grab_with, name, st)
+                else:
+                    img = perf.measure(name, self._grab_with, name, st, subrect)
             except Exception as e:
                 self._disable(name, repr(e))
                 continue
             if img is None:
                 continue  # この回は撮れなかった（DXGI で画面が変わっていない等）。次の方式で撮る
             self._note_backend(name, st)
-            self._check_black(name, st, img, candidates)
+            if subrect is None:
+                self._check_black(name, st, img, candidates)
             self._check_stale(name, st, img)
             return img
         return None
@@ -608,8 +638,8 @@ def note_capture_failure(name: str, reason: str) -> None:
     item["last"] = str(reason)[:200]
 
 
-def grab_client(hwnd) -> Optional[np.ndarray]:
-    """ゲームのクライアント領域を BGR で返す（撮れなければ None）"""
+def grab_client(hwnd, subrect: Optional[tuple[int, int, int, int]] = None) -> Optional[np.ndarray]:
+    """ゲームのクライアント領域を BGR で返す（撮れなければ None）。subrect 指定時は DXGI のみ部分取得を試みる。"""
     global _shared_source, _idle_watch_started
     with _shared_lock:
         if _shared_source is None:
@@ -619,7 +649,9 @@ def grab_client(hwnd) -> Optional[np.ndarray]:
             _idle_watch_started = True
             threading.Thread(target=_close_idle_dxgi, name="rrc-dxgi-idle", daemon=True).start()
         try:
-            return _shared_source.grab(hwnd)
+            if subrect is None:
+                return _shared_source.grab(hwnd)
+            return _shared_source.grab(hwnd, subrect=subrect)
         except PermissionError:
             # ロック画面などで撮影を拒否されたときは、監視を止めず次のフレームを待つ。
             return None
@@ -794,8 +826,55 @@ class ContentLocator:
                 return r
             return st["locked"]
 
+    def locked_rect(self, size: tuple[int, int]) -> Optional[tuple[int, int, int, int]]:
+        """確定済みかつ再確認の時期が来ていなければ、その範囲を返す。そうでなければ None。"""
+        now = self.clock()
+        with self._lock:
+            st = self._states.get(size)
+            if st is None or st["locked"] is None or now >= st["next"]:
+                return None
+            return st["locked"]
+
 
 _locator = ContentLocator()
+
+# 待機中の見張り（モード・マッチング状態）で使う上部帯の高さの割合（MODE_ROI 最大 9%、STATUS_ROI 最大 13% を余裕を持って含む）
+TOP_BAND_RATIO = 0.16
+
+
+def locked_menu_rect(size: tuple[int, int]) -> Optional[tuple[tuple[int, int, int, int], bool]]:
+    """ContentLocator が確定済みかつ再確認不要なら (16:9 メニュー領域 (x0, y0, x1, y1), trimmed)。そうでなければ None。"""
+    w, h = size
+    if w <= 0 or h <= 0:
+        return None
+    rect = _locator.locked_rect((w, h))
+    if rect is None:
+        return None
+    if rect != (0, 0, w, h):
+        return rect, True
+    if w / h > GAME_ASPECT + STRETCH_TOLERANCE:
+        content_w = int(round(h * GAME_ASPECT))
+        x0 = (w - content_w) // 2
+        return (x0, 0, x0 + content_w, h), True
+    return rect, False
+
+
+def top_band_plan(hwnd, ratio: float = TOP_BAND_RATIO) -> Optional[tuple[tuple[int, int, int, int], tuple[int, int, bool]]]:
+    """確定済みかつ再確認不要なウィンドウについて、上部帯の (subrect, (元幅, 元高さ, trimmed)) を返す。"""
+    try:
+        l, t, r, b = win32gui.GetClientRect(hwnd)
+    except Exception:
+        return None  # ウィンドウが閉じた直後などでサイズ取得に失敗したら全画面撮影に任せる
+    w, h = r - l, b - t
+    locked = locked_menu_rect((w, h))
+    if locked is None:
+        return None
+    (mx0, my0, mx1, my1), trimmed = locked
+    mw, mh = mx1 - mx0, my1 - my0
+    band_h = max(16, int(math.ceil(mh * ratio)))
+    if mw < 16 or band_h >= mh:
+        return None
+    return (mx0, my0, mx1, my0 + band_h), (mw, mh, trimmed)
 
 
 def game_area(img: Optional[np.ndarray]) -> tuple[Optional[np.ndarray], bool]:

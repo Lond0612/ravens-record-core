@@ -186,8 +186,8 @@ def _capture_window_content(hwnd) -> Optional[np.ndarray]:
         win32gui.ReleaseDC(hwnd, hwnd_dc)
 
 
-def _crop_roi_percent(img_bgr: np.ndarray, roi_percent: dict) -> np.ndarray:
-    h, w = img_bgr.shape[:2]
+def _crop_roi_percent(img_bgr: np.ndarray, roi_percent: dict, full_size: Optional[tuple[int, int]] = None) -> np.ndarray:
+    w, h = full_size if full_size is not None else (img_bgr.shape[1], img_bgr.shape[0])
     left = int(w * roi_percent["left"])
     top = int(h * roi_percent["top"])
     width = int(w * roi_percent["width"])
@@ -268,11 +268,15 @@ def detect_status(img_bgr: np.ndarray) -> StatusResult:
     global _ocr_langs
     shape = ocr_shapes.read("status", img_bgr)
     if shape is not None:
+        _idle_ocr.note_likely(True, read=shape, keep=shape == "MATCHING")
         return StatusResult(status=shape, raw_text=f"[形] {shape}")
     processed = _preprocess_for_ocr(img_bgr)
     if _text_ratio(processed) < STATUS_TEXT_MIN_RATIO:
+        _idle_ocr.note_likely(False)
         return StatusResult(status=None, raw_text="")  # 文字が無い（読んでも何も出ない）
     likely = _likely_band(img_bgr)
+    if not likely:
+        _idle_ocr.note_likely(False)
     if not _idle_ocr.allow(likely):
         return StatusResult(status=None, raw_text="")
     if _ocr_langs is None:
@@ -282,7 +286,9 @@ def detect_status(img_bgr: np.ndarray) -> StatusResult:
     raw_text = perf.measure("status", pytesseract.image_to_string, processed, lang=_ocr_langs, config=config).strip()
 
     status = _match_status(raw_text)
-    if status is not None and not likely:
+    if likely:
+        _idle_ocr.note_likely(True, read=status, keep=status == "MATCHING")
+    elif status is not None:
         _idle_ocr.unlimit()
     return StatusResult(status=status, raw_text=raw_text)
 
@@ -451,16 +457,27 @@ def detect_current_match_status(target_exe: Optional[str] = None, monitor_index:
     """AC6ウィンドウの中身を直接キャプチャしてマッチング状態を判定する。
     shot: capture_game_window（mode_detector の同名の関数でもよい）で撮ったもの（渡されたら、撮り直さずに使う）"""
     target_exe = target_exe or paths.trigger_exe()
-    hwnd, window_img = shot if shot is not None else capture_game_window(target_exe)
+    raw_shot = shot if shot is not None else capture_game_window(target_exe)
+    if len(raw_shot) == 3:
+        hwnd, window_img, band_meta = raw_shot
+    else:
+        hwnd, window_img = raw_shot
+        band_meta = None
     roi_img = None
     source = "unknown"
 
     if window_img is not None:
-        # 16:9 以外の画面で付く黒い帯・横長のモニターの左右を除く（右上の表示が読み取りの範囲から外れるため。screencap.menu_area）
-        window_img, trimmed = screencap.menu_area(window_img)
-        _health["last_frame"] = {"width": int(window_img.shape[1]), "height": int(window_img.shape[0]), "bars_trimmed": trimmed}
-        roi_img = _crop_roi_percent(window_img, STATUS_ROI_PERCENT)
-        source = "ac6_window_printwindow"
+        if band_meta is not None:
+            mw, mh, trimmed = band_meta
+            _health["last_frame"] = {"width": int(mw), "height": int(mh), "bars_trimmed": trimmed}
+            roi_img = _crop_roi_percent(window_img, STATUS_ROI_PERCENT, full_size=(mw, mh))
+            source = "ac6_window_top_band"
+        else:
+            # 16:9 以外の画面で付く黒い帯・横長のモニターの左右を除く（右上の表示が読み取りの範囲から外れるため。screencap.menu_area）
+            window_img, trimmed = screencap.menu_area(window_img)
+            _health["last_frame"] = {"width": int(window_img.shape[1]), "height": int(window_img.shape[0]), "bars_trimmed": trimmed}
+            roi_img = _crop_roi_percent(window_img, STATUS_ROI_PERCENT)
+            source = "ac6_window_printwindow"
 
     if roi_img is None:
         if not screencap.monitor_fallback_allowed(hwnd):

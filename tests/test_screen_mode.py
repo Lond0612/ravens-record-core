@@ -164,5 +164,33 @@ class LobbyTransitionModeTests(unittest.TestCase):
         self.assertEqual(hooks.modes, [None])
 
 
+class InMatchParentPollThrottleTests(unittest.TestCase):
+    """ScoreDetector 稼働中は親プロセスの detect_current_screen_mode を 3.0 秒間隔に間引きつつ、終了監視は 0.5 秒を維持する"""
+
+    def test_throttles_mode_check_during_match_and_resumes_on_exit(self):
+        ctx = monitor_base.MonitorContext(Config(trigger_exe="nonexistent_rrc_test.exe"), hooks=Hooks())
+        mon = monitor_loop.Monitor(ctx)
+        mon.screen = _FakeScreen("SINGLE")
+        proc = SimpleNamespace(poll=lambda: None, returncode=0)
+        mon.detector_process = proc
+        now = [100.0]
+
+        with patch.object(monitor_loop, "is_process_running", return_value=True), \
+                patch.object(monitor_loop.time, "monotonic", side_effect=lambda: now[0]), \
+                patch.object(monitor_loop, "detect_current_screen_mode",
+                             return_value=SimpleNamespace(mode=None, raw_text="")) as detect:
+            # 100.0〜103.0 を 0.5 秒刻みで 7 回実行 → 100.0 と 103.0 の 2 回だけ呼ばれる
+            for step_i in range(7):
+                now[0] = 100.0 + step_i * 0.5
+                self.assertEqual(mon.step(), monitor_loop.IN_MATCH_INTERVAL_SEC)
+            self.assertEqual(detect.call_count, 2)
+            # ScoreDetector が終了した直後（103.5）は待たずに即チェックされる
+            proc.poll = lambda: 0
+            now[0] = 103.5
+            mon.step()
+            self.assertEqual(detect.call_count, 3)
+            self.assertIsNone(mon.detector_process)
+
+
 if __name__ == "__main__":
     unittest.main()

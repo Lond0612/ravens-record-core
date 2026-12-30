@@ -9,7 +9,7 @@ import uuid
 
 TEST = os.getenv("RRC_PERF_TEST", "")
 INTERVAL = 300
-CATEGORIES = ("dxgi", "printwindow", "gdi", "mss", "device", "mode", "status")
+CATEGORIES = ("dxgi", "printwindow", "gdi", "mss", "device", "mode", "status", "end")
 _ROW = struct.Struct("<QddQ")  # 呼び出し回数、合計秒、最大秒、制限で省いた回数
 _SIZE = _ROW.size * len(CATEGORIES)
 _ENV = "RRC_PERF_COUNTERS"
@@ -149,17 +149,32 @@ class IdleOcrGate:
         self.kind = kind
         self._last = None
         self._unlimited = False
+        self._likely_misses = 0
+        self._keep_likely = False
         self._lock = threading.Lock()
 
     def allow(self, likely=False):
         with self._lock:
             now = time.monotonic()
-            if (TEST != "ocr_always" and not self._unlimited and not likely
+            bypass = likely and (self._keep_likely or self._likely_misses < 2)
+            if (TEST != "ocr_always" and not self._unlimited and not bypass
                     and self._last is not None and now - self._last < 3.0):
                 counts.add(self.kind)
                 return False
             self._last = now
             return True
+
+    def note_likely(self, active, read=None, keep=False):
+        """帯候補による制限解除の連続未読数と維持状態を更新する。"""
+        with self._lock:
+            if not active:
+                self._likely_misses = 0
+                self._keep_likely = False
+            elif read is not None:
+                self._likely_misses = 0
+                self._keep_likely = keep
+            else:
+                self._likely_misses += 1
 
     def limit(self):
         # 前回のOCR時刻はそのままに、形で読める端末の一時的な解除を戻す。
